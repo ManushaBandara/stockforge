@@ -207,6 +207,8 @@ export default function MetadataPage() {
     });
   }, [items, search, activeTab]);
 
+  const [isGenerating, setIsGenerating] = useState(false);
+
   const selectedAsset =
     filteredItems.find((item) => item.id === selectedId) ??
     filteredItems[0] ??
@@ -952,6 +954,19 @@ export default function MetadataPage() {
               </span>
             </div>
 
+            <button
+              type="button"
+              //onClick={handleGenerateSelectedImages}
+              disabled={selectedMissingCount === 0 || isGenerating}
+              className={`${buttonClass} w-full flex items-center justify-center gap-2 text-center disabled:cursor-not-allowed disabled:opacity-40`}
+            >
+              {isGenerating ? (
+                <Clock3 size={14} className="animate-spin" />
+              ) : (
+                <Sparkles size={14} />
+              )}
+              {isGenerating ? "Generating..." : "Generate images"}
+            </button>
             {selectedMissingCount > 0 && (
               <button
                 type="button"
@@ -962,13 +977,6 @@ export default function MetadataPage() {
                 Clear selection
               </button>
             )}
-
-            <div className="mt-3 rounded-lg border border-[#303541] bg-[#111318] p-3">
-              <div className="flex items-center gap-2 text-xs text-slate-400">
-                <Clock3 size={14} />
-                Image generation queue will be implemented next.
-              </div>
-            </div>
           </Panel>
 
           <Panel className="p-4">
