@@ -317,6 +317,8 @@ export default function MetadataPage() {
 
   const selectedMissingCount = selectedIds.size;
 
+  const [showManualWorkspace, setShowManualWorkspace] = useState(false);
+
   async function handleImportImage() {
     if (!selectedAsset || importing || selectedAsset.source !== "generated")
       return;
@@ -456,6 +458,7 @@ export default function MetadataPage() {
             onClick={() => {
               setActiveTab(tab.id);
               setSelectedIds(new Set());
+              setShowManualWorkspace(false);
 
               const firstItem = items.find(
                 (item) => tab.id === "all" || item.source === tab.id,
@@ -473,6 +476,18 @@ export default function MetadataPage() {
           </button>
         ))}
       </div>
+      {activeTab === "manual" && !showManualWorkspace && (
+        <div className="mb-5 flex justify-end">
+          <button
+            type="button"
+            onClick={() => setShowManualWorkspace(true)}
+            className={buttonClass}
+          >
+            <Sparkles size={14} />
+            Open Manual Batch Workspace
+          </button>
+        </div>
+      )}
 
       <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Panel className="p-4">
@@ -1005,8 +1020,10 @@ export default function MetadataPage() {
               Save Changes
             </button>
           </div>
-          <ManualBatchWorkspace />
         </div>
+        {activeTab === "manual" && showManualWorkspace && (
+          <ManualBatchWorkspace onClose={() => setShowManualWorkspace(false)} />
+        )}
       </div>
     </div>
   );
