@@ -1,5 +1,5 @@
 import { motion } from "framer-motion";
-
+import packageJson from "../../../package.json";
 interface StockForgeLogoProps {
   size?: number;
 }
@@ -206,6 +206,21 @@ export default function StockForgeLogo({ size = 160 }: StockForgeLogoProps) {
           /> */}
         </motion.div>
       </motion.div>
+      <div
+        style={{
+          position: "absolute",
+          bottom: "20px",
+          right: "25px",
+          color: "rgba(255, 255, 255, 0.5)",
+          fontSize: "12px",
+          zIndex: 10,
+          fontFamily: "inherit",
+        }}
+      >
+        <p>
+          Version {packageJson.version} © {new Date().getFullYear()}
+        </p>
+      </div>
     </div>
   );
 }
