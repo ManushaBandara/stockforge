@@ -1,0 +1,263 @@
+import { isAbsolute, resolve } from "node:path";
+import { chromium, type BrowserContext } from "playwright";
+
+import type { BrowserProfile, BrowserStateResult } from "../protocol/types.ts";
+
+export type BrowserConnectionState = BrowserStateResult["connectionState"];
+
+export class BrowserManagerError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
+}
+
+type ContextLauncher = (
+  profilePath: string,
+  options: { headless: false },
+) => Promise<BrowserContext>;
+
+interface ManagedProfile {
+  context?: BrowserContext;
+  profilePath?: string;
+  startup?: Promise<void>;
+  closePromise?: Promise<void>;
+  state: BrowserConnectionState;
+}
+
+export class BrowserManager {
+  private readonly profiles = new Map<BrowserProfile, ManagedProfile>();
+  private closing = false;
+  private shutdownPromise?: Promise<void>;
+
+  constructor(
+    private readonly launchContext: ContextLauncher = (profilePath, options) =>
+      chromium.launchPersistentContext(profilePath, options),
+  ) {}
+
+  getState(profile: BrowserProfile): BrowserStateResult {
+    const managed = this.profiles.get(profile);
+    const context = managed?.context;
+    const contextRunning = Boolean(context && managed?.state === "connected");
+    let pageAvailable = false;
+    if (contextRunning && context) {
+      try {
+        pageAvailable = context.pages().some((page) => !page.isClosed());
+      } catch {
+        pageAvailable = false;
+      }
+    }
+
+    return {
+      provider: profile,
+      connectionState: managed?.state ?? "not-started",
+      contextRunning,
+      pageAvailable,
+    };
+  }
+
+  async start(
+    profile: BrowserProfile,
+    profilePath: string,
+  ): Promise<BrowserStateResult> {
+    if (this.closing) {
+      throw new BrowserManagerError(
+        "WORKER_SHUTTING_DOWN",
+        "Worker is shutting down.",
+      );
+    }
+    if (profile !== "chatgpt" && profile !== "gemini") {
+      throw new BrowserManagerError(
+        "INVALID_PROFILE",
+        "Browser profile is not supported.",
+      );
+    }
+    if (
+      typeof profilePath !== "string" ||
+      profilePath.length === 0 ||
+      !isAbsolute(profilePath)
+    ) {
+      throw new BrowserManagerError(
+        "INVALID_PROFILE_PATH",
+        "profilePath must be a non-empty absolute directory path.",
+      );
+    }
+
+    const managed = this.getOrCreateProfile(profile);
+    if (managed.closePromise) {
+      await managed.closePromise;
+      return this.start(profile, profilePath);
+    }
+    if (managed.context && managed.state === "connected") {
+      return this.getState(profile);
+    }
+    if (managed.startup) {
+      await managed.startup;
+      return this.getState(profile);
+    }
+
+    const normalizedPath = resolve(profilePath);
+    for (const [otherProfile, otherManaged] of this.profiles) {
+      if (
+        otherProfile !== profile &&
+        otherManaged.profilePath &&
+        this.normalizeForComparison(otherManaged.profilePath) ===
+          this.normalizeForComparison(normalizedPath) &&
+        (otherManaged.state === "starting" ||
+          otherManaged.state === "connected")
+      ) {
+        throw new BrowserManagerError(
+          "PROFILE_PATH_IN_USE",
+          "The profile directory is already assigned to another provider.",
+        );
+      }
+    }
+
+    managed.profilePath = normalizedPath;
+    managed.state = "starting";
+    const startup = this.launchProfile(
+      profile,
+      normalizedPath,
+      managed,
+    ).finally(() => {
+      if (managed.startup === startup) {
+        managed.startup = undefined;
+      }
+    });
+    managed.startup = startup;
+    await startup;
+    return this.getState(profile);
+  }
+
+  async close(profile: BrowserProfile): Promise<BrowserStateResult> {
+    const managed = this.getOrCreateProfile(profile);
+    if (!managed.closePromise) {
+      const closePromise = this.closeProfile(managed).finally(() => {
+        if (managed.closePromise === closePromise) {
+          managed.closePromise = undefined;
+        }
+      });
+      managed.closePromise = closePromise;
+    }
+    await managed.closePromise;
+    return this.getState(profile);
+  }
+
+  async shutdown(): Promise<void> {
+    if (!this.shutdownPromise) {
+      this.closing = true;
+      this.shutdownPromise = Promise.allSettled(
+        (["chatgpt", "gemini"] as const).map((profile) => this.close(profile)),
+      ).then(() => undefined);
+    }
+    await this.shutdownPromise;
+  }
+
+  private async launchProfile(
+    profile: BrowserProfile,
+    profilePath: string,
+    managed: ManagedProfile,
+  ): Promise<void> {
+    let context: BrowserContext | undefined;
+    try {
+      context = await this.launchContext(profilePath, { headless: false });
+      if (this.closing) {
+        await context.close();
+        throw new BrowserManagerError(
+          "WORKER_SHUTTING_DOWN",
+          "Worker is shutting down.",
+        );
+      }
+
+      managed.context = context;
+      managed.state = "connected";
+      context.on("close", () => {
+        if (managed.context === context) {
+          managed.context = undefined;
+          managed.profilePath = undefined;
+          managed.state = "closed";
+        }
+      });
+
+      const browser = context.browser();
+      browser?.on("disconnected", () => {
+        if (managed.context === context) {
+          managed.context = undefined;
+          managed.profilePath = undefined;
+          managed.state = "disconnected";
+        }
+      });
+
+      const url =
+        profile === "chatgpt"
+          ? "https://chatgpt.com/"
+          : "https://gemini.google.com/app";
+      const page = context.pages()[0] ?? (await context.newPage());
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+    } catch (error) {
+      if (context) {
+        try {
+          await context.close();
+        } catch {
+          // Preserve the startup error while still attempting to release the context.
+        }
+      }
+      managed.context = undefined;
+      managed.profilePath = undefined;
+      managed.state = this.closing ? "closed" : "failed";
+      if (error instanceof BrowserManagerError) {
+        throw error;
+      }
+      throw new BrowserManagerError(
+        "BROWSER_START_FAILED",
+        "Failed to start the persistent browser context.",
+        { cause: error },
+      );
+    }
+  }
+
+  private async closeProfile(managed: ManagedProfile): Promise<void> {
+    if (managed.startup) {
+      try {
+        await managed.startup;
+      } catch {
+        // A failed startup leaves no usable context to close.
+      }
+    }
+
+    const context = managed.context;
+    if (context) {
+      try {
+        await context.close();
+      } finally {
+        if (managed.context === context) {
+          managed.context = undefined;
+          managed.profilePath = undefined;
+          managed.state = "closed";
+        }
+      }
+    } else if (managed.state !== "failed" && managed.state !== "disconnected") {
+      managed.profilePath = undefined;
+      managed.state = "closed";
+    }
+  }
+
+  private normalizeForComparison(profilePath: string): string {
+    const normalizedPath = resolve(profilePath);
+    return process.platform === "win32"
+      ? normalizedPath.toLowerCase()
+      : normalizedPath;
+  }
+
+  private getOrCreateProfile(profile: BrowserProfile): ManagedProfile {
+    let managed = this.profiles.get(profile);
+    if (!managed) {
+      managed = { state: "not-started" };
+      this.profiles.set(profile, managed);
+    }
+    return managed;
+  }
+}

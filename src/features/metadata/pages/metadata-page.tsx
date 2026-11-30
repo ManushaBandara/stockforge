@@ -948,7 +948,6 @@ export default function MetadataPage() {
 
             <div className="mt-4 flex items-center justify-between">
               <span className="text-xs text-slate-400">Selected ideas</span>
-
               <span className="text-sm font-semibold text-white">
                 {selectedMissingCount}
               </span>

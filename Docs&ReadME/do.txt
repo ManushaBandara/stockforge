@@ -1,1 +1,9 @@
 Remove-Item "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
+
+
+cd src-tauri/browser-worker
+
+npx playwright install chromium
+
+npm test
+npm run typecheck

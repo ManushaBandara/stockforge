@@ -547,7 +547,7 @@ export default function SettingsPage() {
                     className={inputClass}
                     value={imageGenerationDelay}
                     onChange={(e) =>
-                      setPublishingDelay(Math.max(0, Number(e.target.value)))
+                      setImageGenerationDelay(Math.max(0, Number(e.target.value)))
                     }
                     placeholder="Enter image generation delay"
                   />

@@ -52,6 +52,12 @@ Built with **Tauri 2, Rust, React, and TypeScript**, StockForge combines the per
 - **Database:** SQLite
 - **Browser Automation:** Chromium-based automation
 
+## Target Image Generation — Project Architecture
+
+<p align="center">
+  <img src="Docs&ReadME/digram.png" alt="Target Image Generation — Project Architecture" width="160" />
+</p>
+
 ## Vision
 
 The goal of StockForge is to create a reliable, efficient, and extensible desktop workspace that simplifies stock asset production.

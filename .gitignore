@@ -27,3 +27,57 @@ dist-ssr
 dev-db/*
 stockforge.db-shm
 stockforge.db-wal
+
+
+
+
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build outputs
+dist/
+**/dist/
+build/
+**/build/
+
+# TypeScript
+*.tsbuildinfo
+
+# Playwright browser binaries and test artifacts
+playwright-report/
+test-results/
+playwright/.cache/
+**/.playwright/
+
+# Persistent browser profiles and authentication sessions
+browser-profiles/
+browser-data/
+**/browser-profiles/
+**/browser-data/
+**/user-data/
+**/profiles/
+
+# Browser session data
+**/Default/Cookies
+**/Default/Cookies-journal
+**/Default/Local Storage/
+**/Default/Session Storage/
+**/Default/IndexedDB/
+**/Default/Network/
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
