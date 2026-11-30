@@ -9,6 +9,7 @@ import { readJsonLines } from "./protocol/reader.ts";
 import {
   PROTOCOL_VERSION,
   type HealthResult,
+  type AuthenticationStatusResult,
   type BrowserStateResult,
   type ShutdownResult,
   type WorkerFailure,
@@ -96,6 +97,7 @@ function parseRequest(
     candidate.operation !== "shutdown" &&
     candidate.operation !== "browser.start" &&
     candidate.operation !== "browser.status" &&
+    candidate.operation !== "browser.auth" &&
     candidate.operation !== "browser.close"
   ) {
     return {
@@ -184,7 +186,14 @@ function parseRequest(
 
 async function handleRequest(
   request: WorkerRequest,
-): Promise<WorkerResponse<HealthResult | ShutdownResult | BrowserStateResult>> {
+): Promise<
+  WorkerResponse<
+    | HealthResult
+    | ShutdownResult
+    | BrowserStateResult
+    | AuthenticationStatusResult
+  >
+> {
   if (request.operation === "health") {
     return {
       protocolVersion: PROTOCOL_VERSION,
@@ -212,7 +221,9 @@ async function handleRequest(
         )
       : request.operation === "browser.status"
         ? browsers.getState(request.payload.profile)
-        : await browsers.close(request.payload.profile);
+        : request.operation === "browser.auth"
+          ? await browsers.getAuthenticationStatus(request.payload.profile)
+          : await browsers.close(request.payload.profile);
   return {
     protocolVersion: PROTOCOL_VERSION,
     requestId: request.requestId,

@@ -7,7 +7,10 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { BrowserManager } from "../dist/browser/browser-manager.js";
+import {
+  BrowserManager,
+  classifyAuthenticationState,
+} from "../dist/browser/browser-manager.js";
 import { chromium } from "playwright";
 import { existsSync } from "node:fs";
 
@@ -299,6 +302,28 @@ test("a failed startup can be retried without stale manager state", async () => 
   await manager.shutdown();
 });
 
+async function removeProfileDirectoryWithRetries(profilePath) {
+  const retryableErrors = new Set(["EBUSY", "EPERM", "ENOTEMPTY"]);
+  const maxRetries = process.platform === "win32" ? 5 : 0;
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rm(profilePath, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (
+        !retryableErrors.has(error.code) ||
+        attempt >= maxRetries
+      ) {
+        throw error;
+      }
+      await new Promise((resolvePromise) =>
+        setTimeout(resolvePromise, 50 * (attempt + 1)),
+      );
+    }
+  }
+}
+
 test("Chromium reuses persistent profile data when its binary is installed", async (context) => {
   const executablePath = chromium.executablePath();
   if (!existsSync(executablePath)) {
@@ -311,23 +336,36 @@ test("Chromium reuses persistent profile data when its binary is installed", asy
   const profilePath = await mkdtemp(
     join(tmpdir(), "stockforge-persistent-test-"),
   );
+  const openContexts = new Set();
   try {
     const first = await chromium.launchPersistentContext(profilePath, {
       headless: false,
     });
+    openContexts.add(first);
     await first.addCookies([
       {
         name: "persistence-check",
         value: "present",
         domain: "example.com",
         path: "/",
+        expires: Math.floor(Date.now() / 1000) + 5 * 60,
       },
     ]);
+    assert.equal(
+      (await first.cookies("https://example.com/")).some(
+        (cookie) =>
+          cookie.name === "persistence-check" && cookie.value === "present",
+      ),
+      true,
+      "test cookie should be present before closing the first context",
+    );
     await first.close();
+    openContexts.delete(first);
 
     const second = await chromium.launchPersistentContext(profilePath, {
       headless: false,
     });
+    openContexts.add(second);
     const cookies = await second.cookies("https://example.com/");
     assert.equal(
       cookies.some(
@@ -335,9 +373,137 @@ test("Chromium reuses persistent profile data when its binary is installed", asy
           cookie.name === "persistence-check" && cookie.value === "present",
       ),
       true,
+      `reopened context cookies: ${JSON.stringify(cookies)}`,
     );
     await second.close();
+    openContexts.delete(second);
   } finally {
-    await rm(profilePath, { recursive: true, force: true });
+    const closeResults = await Promise.allSettled(
+      [...openContexts].map(async (browserContext) => {
+        await browserContext.close();
+        openContexts.delete(browserContext);
+      }),
+    );
+    const closeFailure = closeResults.find(
+      (result) => result.status === "rejected",
+    );
+    if (closeFailure) {
+      throw closeFailure.reason;
+    }
+    await removeProfileDirectoryWithRetries(profilePath);
   }
+});
+
+test("browser.auth returns unknown when no provider page is available", async () => {
+  const worker = startWorker();
+  const response = await worker.send(
+    request("auth-unavailable", "browser.auth", { profile: "chatgpt" }),
+  );
+
+  assert.deepEqual(response.result, {
+    provider: "chatgpt",
+    authenticationState: "unknown",
+  });
+  await worker.send(request("shutdown", "shutdown"));
+  assert.deepEqual(await worker.closed, [0, null]);
+});
+
+function authenticationObservation(profile, controls, overrides = {}) {
+  return {
+    url:
+      profile === "chatgpt"
+        ? "https://chatgpt.com/"
+        : "https://gemini.google.com/app",
+    loading: false,
+    bodyText: "",
+    controls,
+    ...overrides,
+  };
+}
+
+test("authentication classifier recognizes positive controls and sign-in CTAs", () => {
+  assert.equal(
+    classifyAuthenticationState(
+      "chatgpt",
+      authenticationObservation("chatgpt", [
+        { role: "button", name: "Open profile menu" },
+      ]),
+    ),
+    "authenticated",
+  );
+  assert.equal(
+    classifyAuthenticationState(
+      "gemini",
+      authenticationObservation("gemini", [
+        { role: "button", name: "Google Account: Signed in" },
+      ]),
+    ),
+    "authenticated",
+  );
+  assert.equal(
+    classifyAuthenticationState(
+      "chatgpt",
+      authenticationObservation("chatgpt", [
+        { role: "button", name: "Log in" },
+      ]),
+    ),
+    "unauthenticated",
+  );
+  assert.equal(
+    classifyAuthenticationState(
+      "gemini",
+      authenticationObservation("gemini", [
+        { role: "button", name: "Sign in" },
+      ]),
+    ),
+    "unauthenticated",
+  );
+});
+
+test("loading, unexpected, challenge, and conflicting UI return unknown", () => {
+  const chatgptLogin = [{ role: "button", name: "Log in" }];
+  assert.equal(
+    classifyAuthenticationState(
+      "chatgpt",
+      authenticationObservation("chatgpt", chatgptLogin, { loading: true }),
+    ),
+    "unknown",
+  );
+  assert.equal(
+    classifyAuthenticationState(
+      "chatgpt",
+      authenticationObservation("chatgpt", [], {
+        url: "https://example.com/",
+      }),
+    ),
+    "unknown",
+  );
+  assert.equal(
+    classifyAuthenticationState(
+      "chatgpt",
+      authenticationObservation("chatgpt", chatgptLogin, {
+        bodyText: "Verify that you're human",
+      }),
+    ),
+    "unknown",
+  );
+  assert.equal(
+    classifyAuthenticationState(
+      "chatgpt",
+      authenticationObservation("chatgpt", [
+        ...chatgptLogin,
+        { role: "button", name: "Open profile menu" },
+      ]),
+    ),
+    "unknown",
+  );
+  assert.equal(
+    classifyAuthenticationState(
+      "gemini",
+      authenticationObservation("gemini", [], {
+        url: "https://gemini.google.com/challenge/captcha",
+      }),
+    ),
+    "unknown",
+  );
 });

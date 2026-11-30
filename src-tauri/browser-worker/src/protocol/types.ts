@@ -5,6 +5,7 @@ export type WorkerOperation =
   | "shutdown"
   | "browser.start"
   | "browser.status"
+  | "browser.auth"
   | "browser.close";
 export type EmptyPayload = Record<string, never>;
 export type BrowserProfile = "chatgpt" | "gemini";
@@ -21,6 +22,13 @@ export interface ShutdownRequest {
   requestId: string;
   operation: "shutdown";
   payload: EmptyPayload;
+}
+
+export interface BrowserAuthenticationRequest {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  requestId: string;
+  operation: "browser.auth";
+  payload: { profile: BrowserProfile };
 }
 
 export interface BrowserStartRequest {
@@ -49,6 +57,7 @@ export type WorkerRequest =
   | ShutdownRequest
   | BrowserStartRequest
   | BrowserStatusRequest
+  | BrowserAuthenticationRequest
   | BrowserCloseRequest;
 
 export interface WorkerSuccess<T extends object = Record<string, never>> {
@@ -92,4 +101,9 @@ export interface BrowserStateResult {
     | "closed";
   contextRunning: boolean;
   pageAvailable: boolean;
+}
+
+export interface AuthenticationStatusResult {
+  provider: BrowserProfile;
+  authenticationState: "authenticated" | "unauthenticated" | "unknown";
 }

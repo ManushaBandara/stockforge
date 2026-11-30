@@ -110,6 +110,7 @@ pub fn run() {
             commands::system::get_database_status,
             commands::settings::get_setting,
             commands::settings::set_setting,
+            commands::browsers::discover_browsers,
             commands::dashboard::get_dashboard_data,
             commands::credentials::save_gemini_api_key,
             commands::credentials::has_gemini_api_key,

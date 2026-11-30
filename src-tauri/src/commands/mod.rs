@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod batches;
+pub mod browsers;
 pub mod credentials;
 pub mod dashboard;
 pub mod manual_assets;

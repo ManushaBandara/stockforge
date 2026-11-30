@@ -19,9 +19,25 @@ import {
   TriangleAlert,
   LoaderCircle,
   Layers3,
+  RefreshCw,
   X,
 } from "lucide-react";
 
+import { SiGooglechrome, SiBrave, SiFirefox } from "react-icons/si";
+import type { IconType } from "react-icons";
+
+const BROWSER_ICONS: Record<string, IconType> = {
+  chrome: SiGooglechrome,
+  brave: SiBrave,
+  firefox: SiFirefox,
+};
+
+const BROWSER_ICON_COLORS: Record<string, string> = {
+  chrome: "#EA4335",
+  brave: "#FB542B",
+  firefox: "#FF7139",
+  edge: "#0AA7A0",
+};
 import {
   PageHeader,
   Panel,
@@ -33,38 +49,34 @@ import {
 
 import { notify } from "@/features/notifications/lib/notification";
 import { ACCENT_COLORS, type AccentColor } from "../accent-colors";
+import {
+  DEFAULT_PREFERENCES,
+  type AppPreferences,
+} from "../context/preferences-context";
 
-interface AppPreferences {
-  startup: boolean;
-  defaultWorkspace: string;
-  theme: string;
-  accentColor: AccentColor;
-  storagePath: string;
-  aiProvider: string;
-  workerLimit: string;
-  retryLimit: string;
-  notifications: boolean;
-  completionAlerts: boolean;
-  errorAlerts: boolean;
-  imageGenerationDelay: number;
-  publishingDelay: number;
+type BrowserCompatibility =
+  | "supportedChannel"
+  | "customExecutable"
+  | "unsupported";
+
+interface DiscoveredBrowser {
+  id: string;
+  displayName: string;
+  family: "chromium" | "firefox";
+  executablePath: string | null;
+  applicationPath: string | null;
+  detectionSource: string;
+  installed: boolean;
+  automationCompatibility: BrowserCompatibility;
+  compatibilityExplanation: string;
 }
 
-const DEFAULT_PREFERENCES: AppPreferences = {
-  startup: true,
-  defaultWorkspace: "Overview",
-  theme: "Dark",
-  accentColor: "violet",
-  storagePath: "",
-  aiProvider: "Gemini",
-  imageGenerationDelay: 30,
-  publishingDelay: 30,
-  workerLimit: "2",
-  retryLimit: "3",
-  notifications: true,
-  completionAlerts: true,
-  errorAlerts: true,
-};
+interface BrowserDiscoveryResult {
+  browsers: DiscoveredBrowser[];
+  warnings: string[];
+}
+
+const BUNDLED_BROWSER_ID = "playwright-chromium";
 
 const sections = [
   { id: "general", label: "General", icon: Settings },
@@ -180,15 +192,49 @@ export default function SettingsPage() {
   const [publishingDelay, setPublishingDelay] = useState(
     DEFAULT_PREFERENCES.publishingDelay ?? 30,
   );
+  const [selectedBrowserId, setSelectedBrowserId] = useState(
+    DEFAULT_PREFERENCES.selectedBrowserId,
+  );
+  const [discoveredBrowsers, setDiscoveredBrowsers] = useState<
+    DiscoveredBrowser[]
+  >([]);
+  const [loadingBrowserDiscovery, setLoadingBrowserDiscovery] = useState(false);
+  const [browserDiscoveryError, setBrowserDiscoveryError] = useState<
+    string | null
+  >(null);
+  const [browserDiscoveryWarnings, setBrowserDiscoveryWarnings] = useState<
+    string[]
+  >([]);
   const [loadingToastId, setLoadingToastId] = useState<
     string | number | undefined
   >();
 
   const active = sections.find((section) => section.id === activeSection)!;
+  const selectedBrowserDetected =
+    selectedBrowserId === BUNDLED_BROWSER_ID ||
+    discoveredBrowsers.some((browser) => browser.id === selectedBrowserId);
 
   function update<T>(setter: (value: T) => void, value: T) {
     setter(value);
   }
+
+  async function refreshBrowserDiscovery() {
+    setLoadingBrowserDiscovery(true);
+    setBrowserDiscoveryError(null);
+    try {
+      const result = await invoke<BrowserDiscoveryResult>("discover_browsers");
+      setDiscoveredBrowsers(result.browsers);
+      setBrowserDiscoveryWarnings(result.warnings);
+    } catch (error) {
+      setBrowserDiscoveryError(String(error));
+    } finally {
+      setLoadingBrowserDiscovery(false);
+    }
+  }
+
+  useEffect(() => {
+    void refreshBrowserDiscovery();
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -224,6 +270,7 @@ export default function SettingsPage() {
         setErrorAlerts(preferences.errorAlerts);
         setImageGenerationDelay(preferences.imageGenerationDelay);
         setPublishingDelay(preferences.publishingDelay);
+        setSelectedBrowserId(preferences.selectedBrowserId);
       } catch (error) {
         if (!cancelled) {
           notify.error("Failed to load settings", {
@@ -285,14 +332,22 @@ export default function SettingsPage() {
       notifications,
       completionAlerts,
       errorAlerts,
+      selectedBrowserId,
     };
 
     setSaving(true);
 
     try {
+      const stored = await invoke<unknown>("get_setting", {
+        key: "app.preferences",
+      });
+      const storedPreferences =
+        stored !== null && typeof stored === "object" && !Array.isArray(stored)
+          ? (stored as Record<string, unknown>)
+          : {};
       await invoke("set_setting", {
         key: "app.preferences",
-        value: preferences,
+        value: { ...storedPreferences, ...preferences },
       });
 
       notify.success("Settings saved successfully!", {
@@ -547,7 +602,9 @@ export default function SettingsPage() {
                     className={inputClass}
                     value={imageGenerationDelay}
                     onChange={(e) =>
-                      setImageGenerationDelay(Math.max(0, Number(e.target.value)))
+                      setImageGenerationDelay(
+                        Math.max(0, Number(e.target.value)),
+                      )
                     }
                     placeholder="Enter image generation delay"
                   />
@@ -798,21 +855,107 @@ export default function SettingsPage() {
             {activeSection === "browser" && (
               <>
                 <Field
-                  label="Browser engine"
-                  description="Browser used for assisted Adobe Stock workflows."
+                  label="Browser for Playwright workflows"
+                  description="The selection is saved now; installed-browser launching is a later integration step."
                 >
-                  <input className={inputClass} value="Chromium" readOnly />
+                  <select
+                    className={inputClass}
+                    value={selectedBrowserId}
+                    onChange={(event) =>
+                      setSelectedBrowserId(event.target.value)
+                    }
+                    disabled={saving}
+                  >
+                    <option value={BUNDLED_BROWSER_ID}>
+                      Playwright Chromium (bundled default)
+                    </option>
+                    {!selectedBrowserDetected && (
+                      <option value={selectedBrowserId} disabled>
+                        Previously selected browser (not detected)
+                      </option>
+                    )}
+                    {discoveredBrowsers.map((browser) => {
+                      const selectable =
+                        browser.installed &&
+                        browser.automationCompatibility !== "unsupported";
+                      const compatibilityLabel =
+                        browser.automationCompatibility === "supportedChannel"
+                          ? "supported channel"
+                          : browser.automationCompatibility ===
+                              "customExecutable"
+                            ? "custom executable"
+                            : "unsupported by current worker";
+                      return (
+                        <option
+                          key={browser.id}
+                          value={browser.id}
+                          disabled={!selectable}
+                        >
+                          {browser.displayName} · {compatibilityLabel}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  {!selectedBrowserDetected && (
+                    <p className="mt-2 text-xs text-amber-300" role="status">
+                      The saved browser is no longer detected. Select the
+                      bundled browser or another supported installation.
+                    </p>
+                  )}
                 </Field>
 
                 <Field
-                  label="Browser profile"
-                  description="A dedicated profile keeps the automation session separate."
+                  label="Browser discovery"
+                  description="Detected installations are listed with their current worker compatibility."
                 >
-                  <input
-                    className={inputClass}
-                    placeholder="Browser profile directory"
-                    disabled
-                  />
+                  <div className="space-y-3">
+                    <button
+                      type="button"
+                      className={buttonClass}
+                      onClick={() => void refreshBrowserDiscovery()}
+                      disabled={loadingBrowserDiscovery}
+                    >
+                      <RefreshCw
+                        size={14}
+                        className={
+                          loadingBrowserDiscovery ? "animate-spin" : ""
+                        }
+                      />
+                      {loadingBrowserDiscovery ? "Scanning..." : "Refresh"}
+                    </button>
+
+                    <div className="rounded-md border border-[#303541] bg-[#17191F] px-3 py-3">
+                      <p className="text-sm font-medium text-slate-200">
+                        Playwright Chromium
+                      </p>
+                      <p className="mt-1 text-xs text-slate-400">
+                        Bundled default · managed by Playwright, not an
+                        installed browser selection.
+                      </p>
+                    </div>
+
+                    {discoveredBrowsers.length === 0 &&
+                      !loadingBrowserDiscovery && (
+                        <p className="text-xs text-slate-400">
+                          No supported browser installations detected.
+                        </p>
+                      )}
+
+                    {browserDiscoveryWarnings.map((warning) => (
+                      <p
+                        key={warning}
+                        className="text-xs text-amber-300"
+                        role="status"
+                      >
+                        {warning}
+                      </p>
+                    ))}
+                    {browserDiscoveryError && (
+                      <p className="text-xs text-red-300" role="alert">
+                        Browser discovery failed: {browserDiscoveryError}
+                      </p>
+                    )}
+                  </div>
                 </Field>
               </>
             )}

@@ -22,6 +22,9 @@ export interface AppPreferences {
   notifications: boolean;
   completionAlerts: boolean;
   errorAlerts: boolean;
+  imageGenerationDelay: number;
+  publishingDelay: number;
+  selectedBrowserId: string;
 }
 
 export const DEFAULT_PREFERENCES: AppPreferences = {
@@ -36,6 +39,9 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   notifications: true,
   completionAlerts: true,
   errorAlerts: true,
+  imageGenerationDelay: 30,
+  publishingDelay: 30,
+  selectedBrowserId: "playwright-chromium",
 };
 
 interface PreferencesContextValue {
@@ -79,6 +85,11 @@ function normalizePreferences(
     accentColor: isAccentColor(preferences.accentColor)
       ? preferences.accentColor
       : DEFAULT_PREFERENCES.accentColor,
+    selectedBrowserId:
+      typeof preferences.selectedBrowserId === "string" &&
+      preferences.selectedBrowserId.trim().length > 0
+        ? preferences.selectedBrowserId
+        : DEFAULT_PREFERENCES.selectedBrowserId,
   };
 }
 

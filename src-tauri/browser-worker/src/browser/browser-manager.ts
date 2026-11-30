@@ -1,7 +1,11 @@
 import { isAbsolute, resolve } from "node:path";
 import { chromium, type BrowserContext } from "playwright";
 
-import type { BrowserProfile, BrowserStateResult } from "../protocol/types.ts";
+import type {
+  AuthenticationStatusResult,
+  BrowserProfile,
+  BrowserStateResult,
+} from "../protocol/types.ts";
 
 export type BrowserConnectionState = BrowserStateResult["connectionState"];
 
@@ -26,6 +30,74 @@ interface ManagedProfile {
   startup?: Promise<void>;
   closePromise?: Promise<void>;
   state: BrowserConnectionState;
+}
+
+interface AuthenticationControl {
+  role: string;
+  name: string;
+}
+
+interface AuthenticationPageObservation {
+  url: string;
+  loading: boolean;
+  bodyText: string;
+  controls: AuthenticationControl[];
+}
+
+export function classifyAuthenticationState(
+  profile: BrowserProfile,
+  observation: AuthenticationPageObservation,
+): AuthenticationStatusResult["authenticationState"] {
+  let hostname: string;
+  let pathname: string;
+  try {
+    const url = new URL(observation.url);
+    hostname = url.hostname.toLowerCase();
+    pathname = url.pathname.toLowerCase();
+  } catch {
+    return "unknown";
+  }
+
+  const expectedDomain =
+    profile === "chatgpt"
+      ? hostname === "chatgpt.com" || hostname.endsWith(".chatgpt.com") ||
+        hostname === "openai.com" || hostname.endsWith(".openai.com")
+      : hostname === "gemini.google.com" || hostname === "accounts.google.com";
+  if (!expectedDomain || observation.loading) {
+    return "unknown";
+  }
+
+  const visibleUi = `${observation.bodyText}\n${observation.controls
+    .map((control) => control.name)
+    .join("\n")}`;
+  const challenge =
+    /\b(?:captcha|recaptcha|verify|verification|two[- ]step|two[- ]factor|2fa|multi[- ]factor|\bmfa\b|security challenge|security code|one-time code|unusual traffic|suspicious activity|access denied|temporarily blocked|checking your browser|confirm your identity)\b/i.test(
+      visibleUi,
+    ) || /\/(?:challenge|captcha)(?:\/|$)/i.test(pathname);
+  if (challenge) {
+    return "unknown";
+  }
+
+  const buttons = observation.controls.filter(
+    (control) => control.role === "button",
+  );
+  const unauthenticated = buttons.some((control) =>
+    profile === "chatgpt"
+      ? /^log in$/i.test(control.name.trim())
+      : /^sign in$/i.test(control.name.trim()),
+  );
+  const authenticated = buttons.some((control) =>
+    profile === "chatgpt"
+      ? /^(?:open )?(?:user|profile|account) menu$/i.test(
+          control.name.trim(),
+        )
+      : /^google account(?:\s*[:(].*)?$/i.test(control.name.trim()),
+  );
+
+  if (authenticated === unauthenticated) {
+    return "unknown";
+  }
+  return authenticated ? "authenticated" : "unauthenticated";
 }
 
 export class BrowserManager {
@@ -57,6 +129,60 @@ export class BrowserManager {
       contextRunning,
       pageAvailable,
     };
+  }
+
+  async getAuthenticationStatus(
+    profile: BrowserProfile,
+  ): Promise<AuthenticationStatusResult> {
+    const unknown: AuthenticationStatusResult = {
+      provider: profile,
+      authenticationState: "unknown",
+    };
+    const managed = this.profiles.get(profile);
+    const context = managed?.context;
+    if (!context || managed?.state !== "connected") {
+      return unknown;
+    }
+
+    try {
+      const browser = context.browser();
+      if (browser && !browser.isConnected()) {
+        return unknown;
+      }
+      const pages = context.pages().filter((page) => !page.isClosed());
+      if (pages.length !== 1) {
+        return unknown;
+      }
+
+      const observation = await pages[0].evaluate(() => {
+        const body = document.body;
+        const controls = Array.from(
+          document.querySelectorAll<HTMLElement>("button, [role='button']"),
+        )
+          .filter((element) => element.getClientRects().length > 0)
+          .map((element) => ({
+            role: element.getAttribute("role") ?? "button",
+            name:
+              element.getAttribute("aria-label") ||
+              element.getAttribute("title") ||
+              element.innerText.trim() ||
+              element.querySelector("img")?.getAttribute("alt") ||
+              "",
+          }));
+        return {
+          url: location.href,
+          loading: document.readyState !== "complete" || !body,
+          bodyText: body?.innerText ?? "",
+          controls,
+        };
+      });
+      return {
+        provider: profile,
+        authenticationState: classifyAuthenticationState(profile, observation),
+      };
+    } catch {
+      return unknown;
+    }
   }
 
   async start(
