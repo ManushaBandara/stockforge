@@ -1,13 +1,17 @@
 use sqlx::{Row, SqlitePool};
 use std::{
     collections::HashMap,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 use uuid::Uuid;
 
 use crate::errors::{AppError, AppResult};
 
-use crate::models::metadata_studio::{MetadataStudioData, MetadataStudioImage, MetadataStudioItem};
+use crate::models::metadata_studio::{
+    ImageGenerationOutcome, MetadataStudioData, MetadataStudioImage, MetadataStudioItem,
+};
 
 use crate::models::metadata_studio::MetadataStudioUpdate;
 
@@ -51,6 +55,16 @@ pub async fn get_metadata_studio_data(pool: &SqlitePool) -> AppResult<MetadataSt
                 ),
                 'not_started'
             ) AS image_generation_status,
+
+                        (
+                                SELECT json_extract(j.result_json, '$.provider')
+                                FROM jobs j
+                                WHERE j.asset_id = a.id
+                                    AND j.job_type = 'other'
+                                    AND json_extract(j.payload_json, '$.task') = 'generate_image'
+                                ORDER BY j.created_at DESC
+                                LIMIT 1
+                        ) AS image_generation_provider,
 
             COALESCE(a.is_selected, 0) AS is_selected,
             a.status AS asset_status,
@@ -121,6 +135,7 @@ pub async fn get_metadata_studio_data(pool: &SqlitePool) -> AppResult<MetadataSt
                 asset_id,
                 image_path: row.try_get("image_path")?,
                 image_generation_status: row.try_get("image_generation_status")?,
+                image_generation_provider: row.try_get("image_generation_provider")?,
                 is_selected: row.try_get::<i64, _>("is_selected")? != 0,
                 status: row.try_get("asset_status")?,
                 created_at: row.try_get("asset_created_at")?,
@@ -208,6 +223,7 @@ pub async fn get_metadata_studio_data(pool: &SqlitePool) -> AppResult<MetadataSt
                 asset_id: row.try_get("asset_id")?,
                 image_path: row.try_get("image_path")?,
                 image_generation_status: "not_started".to_string(),
+                image_generation_provider: None,
                 is_selected: row.try_get::<i64, _>("is_selected")? != 0,
                 status: row.try_get("asset_status")?,
                 created_at: row.try_get("asset_created_at")?,
@@ -599,5 +615,489 @@ pub async fn save_metadata_studio_item(
 
     transaction.commit().await?;
 
+    Ok(())
+}
+
+pub async fn generate_selected_images(
+    pool: &SqlitePool,
+    app_data_dir: &Path,
+    worker_dir: &Path,
+    selected_ids: Vec<String>,
+) -> AppResult<Vec<ImageGenerationOutcome>> {
+    let preferences: Option<String> =
+        sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key = 'app.preferences'")
+            .fetch_optional(pool)
+            .await?;
+    let preferences: serde_json::Value = serde_json::from_str(
+        preferences
+            .as_deref()
+            .ok_or_else(|| AppError::InvalidInput("Settings are unavailable.".into()))?,
+    )?;
+    let storage_path = preferences["storagePath"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            AppError::InvalidInput("Configure the asset storage path in Settings.".into())
+        })?;
+    let browser_id = preferences["selectedBrowserId"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            AppError::InvalidInput("Select a browser in Settings before generating images.".into())
+        })?;
+    let executable_path = resolve_selected_browser(browser_id)?;
+    let retries = preferences["retryLimit"]
+        .as_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(5);
+    let mut ids = Vec::new();
+    for id in selected_ids {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+
+    let mut outcomes = Vec::with_capacity(ids.len());
+    for idea_id in ids {
+        let prepared = prepare_image_job(pool, &idea_id, (retries + 1) * 2).await;
+        let (asset_id, job_id, prompt) = match prepared {
+            Ok(Some(job)) => job,
+            Ok(None) => {
+                outcomes.push(ImageGenerationOutcome {
+                    id: idea_id,
+                    status: "failed".into(),
+                    provider: None,
+                    error: Some("An image generation job is already running for this item.".into()),
+                });
+                continue;
+            }
+            Err(error) => {
+                outcomes.push(ImageGenerationOutcome {
+                    id: idea_id,
+                    status: "failed".into(),
+                    provider: None,
+                    error: Some(error.to_string()),
+                });
+                continue;
+            }
+        };
+
+        sqlx::query("UPDATE jobs SET status = 'running', started_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
+            .bind(&job_id)
+            .execute(pool)
+            .await?;
+
+        let temp_dir = std::env::temp_dir().join(format!("stockforge-image-{}", Uuid::new_v4()));
+        let mut generated = None;
+        let mut last_error = String::from("Image generation failed.");
+        for (provider, profile) in [("chatgpt", "chatgpt"), ("gemini", "gemini")] {
+            for _ in 0..=retries {
+                let download_dir = temp_dir.join(profile);
+                sqlx::query("UPDATE jobs SET status = 'running', attempt_count = attempt_count + 1, updated_at = datetime('now') WHERE id = ?")
+                        .bind(&job_id)
+                        .execute(pool)
+                        .await?;
+                match run_image_worker_async(
+                    profile,
+                    &prompt,
+                    &download_dir,
+                    &app_data_dir.join("browser-profiles").join(profile),
+                    executable_path.as_deref(),
+                    worker_dir,
+                    pool,
+                    &job_id,
+                )
+                .await
+                {
+                    Ok(path) => {
+                        generated = Some((path, provider));
+                        break;
+                    }
+                    Err(error) => last_error = error,
+                }
+            }
+            if generated.is_some() {
+                break;
+            }
+        }
+
+        if let Some((source, provider)) = generated {
+            sqlx::query(
+                "UPDATE jobs SET status = 'waiting', updated_at = datetime('now') WHERE id = ?",
+            )
+            .bind(&job_id)
+            .execute(pool)
+            .await?;
+            let file_result =
+                persist_generated_image(pool, &storage_path, &asset_id, &source, &job_id, provider)
+                    .await;
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            match file_result {
+                Ok(()) => {
+                    outcomes.push(ImageGenerationOutcome {
+                        id: idea_id,
+                        status: "completed".into(),
+                        provider: Some(provider.into()),
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    set_image_job_failed(pool, &job_id, &error.to_string()).await?;
+                    outcomes.push(ImageGenerationOutcome {
+                        id: idea_id,
+                        status: "failed".into(),
+                        provider: None,
+                        error: Some(error.to_string()),
+                    });
+                }
+            }
+        } else {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            set_image_job_failed(pool, &job_id, &last_error).await?;
+            outcomes.push(ImageGenerationOutcome {
+                id: idea_id,
+                status: "failed".into(),
+                provider: None,
+                error: Some(last_error),
+            });
+        }
+    }
+    Ok(outcomes)
+}
+
+fn resolve_selected_browser(browser_id: &str) -> AppResult<Option<String>> {
+    if browser_id == "playwright-chromium" {
+        return Ok(None);
+    }
+    if !matches!(browser_id, "chrome" | "edge" | "brave") {
+        return Err(AppError::InvalidInput(
+            "The selected browser is not supported.".into(),
+        ));
+    }
+    let discovery =
+        crate::services::browser_discovery::discover_browsers().map_err(AppError::InvalidInput)?;
+    discovery
+        .browsers
+        .into_iter()
+        .find(|browser| browser.id == browser_id)
+        .and_then(|browser| browser.executable_path)
+        .filter(|path| Path::new(path).is_file())
+        .map(Some)
+        .ok_or_else(|| {
+            AppError::InvalidInput(
+                "The selected browser is not installed or its executable is unavailable.".into(),
+            )
+        })
+}
+
+async fn prepare_image_job(
+    pool: &SqlitePool,
+    idea_id: &str,
+    max_attempts: usize,
+) -> AppResult<Option<(String, String, String)>> {
+    let mut transaction = pool.begin().await?;
+    let row = sqlx::query("SELECT image_prompt FROM stock_ideas WHERE id = ?")
+        .bind(idea_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or_else(|| AppError::InvalidInput("Selected stock idea was not found.".into()))?;
+    let prompt: String = row.try_get("image_prompt")?;
+    if prompt.trim().is_empty() {
+        return Err(AppError::InvalidInput(
+            "This item has no image-generation prompt.".into(),
+        ));
+    }
+    sqlx::query("UPDATE stock_ideas SET image_prompt = image_prompt WHERE id = ?")
+        .bind(idea_id)
+        .execute(&mut *transaction)
+        .await?;
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM jobs j JOIN assets a ON a.id = j.asset_id WHERE a.stock_idea_id = ? AND j.job_type = 'other' AND json_extract(j.payload_json, '$.task') = 'generate_image' AND j.status IN ('pending', 'queued', 'running', 'waiting'))",
+    )
+    .bind(idea_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+    let already_has_image: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM assets a JOIN asset_files af ON af.asset_id = a.id WHERE a.stock_idea_id = ? AND a.source_type = 'generated' AND a.deleted_at IS NULL AND a.is_archived = 0 AND af.file_type IN ('original', 'preview'))",
+    )
+    .bind(idea_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+    if active || already_has_image {
+        transaction.rollback().await?;
+        return Ok(None);
+    }
+    let existing_asset: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM assets WHERE stock_idea_id = ? AND source_type = 'generated' AND deleted_at IS NULL AND is_archived = 0 ORDER BY created_at LIMIT 1",
+    )
+    .bind(idea_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let asset_id = existing_asset.unwrap_or_else(|| Uuid::new_v4().to_string());
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM assets WHERE id = ?)")
+        .bind(&asset_id)
+        .fetch_one(&mut *transaction)
+        .await?
+    {
+        sqlx::query("INSERT INTO assets (id, original_filename, status, source_type, created_at, updated_at, stock_idea_id) VALUES (?, ?, 'imported', 'generated', datetime('now'), datetime('now'), ?)")
+            .bind(&asset_id)
+            .bind(format!("{}.png", idea_id))
+            .bind(idea_id)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let job_id = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO jobs (id, asset_id, job_type, status, payload_json, max_attempts, created_at, updated_at) VALUES (?, ?, 'other', 'pending', ?, ?, datetime('now'), datetime('now'))")
+        .bind(&job_id)
+        .bind(&asset_id)
+        .bind(serde_json::json!({"task":"generate_image"}).to_string())
+        .bind(max_attempts as i64)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(Some((asset_id, job_id, prompt)))
+}
+
+fn run_image_worker(
+    profile: &str,
+    prompt: &str,
+    download_directory: &Path,
+    profile_path: &Path,
+    executable_path: Option<&str>,
+    worker_dir: &Path,
+    pool: &SqlitePool,
+    job_id: &str,
+) -> Result<PathBuf, String> {
+    let worker_entry = worker_dir.join("dist/index.js");
+    if !worker_entry.is_file() {
+        return Err("The browser automation worker is not available.".to_string());
+    }
+    let mut child = Command::new("node")
+        .arg(&worker_entry)
+        .current_dir(worker_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| {
+            "Browser automation runtime is unavailable; Node.js 22.14 or newer is required."
+                .to_string()
+        })?;
+    let request_id = Uuid::new_v4().to_string();
+    let mut request = serde_json::json!({
+        "protocolVersion": 1,
+        "requestId": request_id,
+        "operation": "image.generate",
+        "payload": {
+            "profile": profile,
+            "profilePath": profile_path,
+            "prompt": prompt,
+            "downloadDirectory": download_directory
+        }
+    });
+    if let Some(executable_path) = executable_path {
+        request["payload"]["executablePath"] =
+            serde_json::Value::String(executable_path.to_string());
+    }
+    writeln!(child.stdin.as_mut().unwrap(), "{request}").map_err(|_| {
+        "Could not send an image-generation request to the browser worker.".to_string()
+    })?;
+    drop(child.stdin.take());
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut response_line = String::new();
+    let response: serde_json::Value = loop {
+        response_line.clear();
+        if reader
+            .read_line(&mut response_line)
+            .map_err(|_| "Could not read the browser worker response.".to_string())?
+            == 0
+        {
+            let mut diagnostic = String::new();
+            if let Some(stderr) = child.stderr.take() {
+                let _ = stderr.take(8192).read_to_string(&mut diagnostic);
+            }
+            let exit_status = child.wait().ok();
+            let code = exit_status
+                .and_then(|status| status.code())
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let hint = if diagnostic.contains("ERR_MODULE_NOT_FOUND")
+                || diagnostic.contains("Cannot find package")
+            {
+                "Playwright is missing from the browser worker installation"
+            } else if diagnostic.contains("bad option")
+                || diagnostic.contains("unknown option")
+                || diagnostic.contains("experimental-strip-types")
+            {
+                "the Node.js runtime does not support this worker"
+            } else if diagnostic.contains("stockforge-browser-worker: unexpected asynchronous failure")
+                || diagnostic.contains("stockforge-browser-worker: worker terminated")
+            {
+                "the browser worker encountered an internal asynchronous failure"
+            } else {
+                "the worker failed during startup or request handling"
+            };
+            return Err(format!(
+                "Browser worker exited before responding (exit code {code}): {hint}."
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_str(&response_line)
+            .map_err(|_| "The browser worker returned an invalid response.".to_string())?;
+        if value["requestId"] == request_id && value["progress"] == "downloading" {
+            let pool = pool.clone();
+            let job_id = job_id.to_string();
+            let _ = tauri::async_runtime::block_on(async move {
+                sqlx::query(
+                    "UPDATE jobs SET status = 'waiting', updated_at = datetime('now') WHERE id = ?",
+                )
+                .bind(job_id)
+                .execute(&pool)
+                .await
+            });
+            continue;
+        }
+        break value;
+    };
+    let _ = child.wait();
+    if response["success"] != true {
+        return Err(response["error"]["message"]
+            .as_str()
+            .unwrap_or("Image generation failed in the browser.")
+            .to_string());
+    }
+    let path = response["result"]["filePath"]
+        .as_str()
+        .ok_or_else(|| "The browser worker did not return a downloaded image.".to_string())?;
+    let path = PathBuf::from(path);
+    let metadata = std::fs::metadata(&path)
+        .map_err(|_| "The downloaded image file is missing.".to_string())?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err("The downloaded image file is empty or invalid.".into());
+    }
+    Ok(path)
+}
+
+async fn run_image_worker_async(
+    profile: &str,
+    prompt: &str,
+    download_directory: &Path,
+    profile_path: &Path,
+    executable_path: Option<&str>,
+    worker_dir: &Path,
+    pool: &SqlitePool,
+    job_id: &str,
+) -> Result<PathBuf, String> {
+    let profile = profile.to_string();
+    let prompt = prompt.to_string();
+    let download_directory = download_directory.to_path_buf();
+    let profile_path = profile_path.to_path_buf();
+    let executable_path = executable_path.map(str::to_string);
+    let worker_dir = worker_dir.to_path_buf();
+    let pool = pool.clone();
+    let job_id = job_id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        run_image_worker(
+            &profile,
+            &prompt,
+            &download_directory,
+            &profile_path,
+            executable_path.as_deref(),
+            &worker_dir,
+            &pool,
+            &job_id,
+        )
+    })
+    .await
+    .map_err(|_| "The browser worker stopped unexpectedly.".to_string())?
+}
+
+async fn persist_generated_image(
+    pool: &SqlitePool,
+    storage_root: &Path,
+    asset_id: &str,
+    source: &Path,
+    job_id: &str,
+    provider: &str,
+) -> AppResult<()> {
+    let extension = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let mime_type = match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "png" => "image/png",
+        _ => {
+            return Err(AppError::InvalidInput(
+                "The downloaded image format is not supported.".into(),
+            ));
+        }
+    };
+    let size = std::fs::metadata(source)?.len();
+    if size == 0 {
+        return Err(AppError::InvalidInput(
+            "The downloaded image is empty.".into(),
+        ));
+    }
+    let idea_id: String = sqlx::query_scalar("SELECT stock_idea_id FROM assets WHERE id = ?")
+        .bind(asset_id)
+        .fetch_one(pool)
+        .await?;
+    let destination_dir = storage_root.join("originals").join(&idea_id);
+    std::fs::create_dir_all(&destination_dir)?;
+    let filename = format!("{}.{}", Uuid::new_v4(), extension);
+    let destination = destination_dir.join(&filename);
+    let mut transaction = pool.begin().await?;
+    if let Err(error) = std::fs::copy(source, &destination) {
+        let _ = std::fs::remove_file(&destination);
+        return Err(error.into());
+    }
+    let copied_size = match std::fs::metadata(&destination) {
+        Ok(metadata) => metadata.len(),
+        Err(error) => {
+            let _ = std::fs::remove_file(&destination);
+            return Err(error.into());
+        }
+    };
+    if copied_size == 0 {
+        let _ = std::fs::remove_file(&destination);
+        return Err(AppError::InvalidInput("The saved image is empty.".into()));
+    }
+    let file_id = Uuid::new_v4().to_string();
+    let result = async {
+        sqlx::query("INSERT INTO asset_files (id, asset_id, file_type, storage_path, filename, mime_type, file_size, created_at) VALUES (?, ?, 'original', ?, ?, ?, ?, datetime('now'))")
+            .bind(file_id)
+            .bind(asset_id)
+            .bind(destination.to_string_lossy().to_string())
+            .bind(filename)
+            .bind(mime_type)
+            .bind(copied_size as i64)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("UPDATE jobs SET status = 'completed', result_json = ?, finished_at = datetime('now'), updated_at = datetime('now'), error_message = NULL WHERE id = ?")
+            .bind(serde_json::json!({"provider": provider}).to_string())
+            .bind(job_id)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok::<(), sqlx::Error>(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = std::fs::remove_file(destination);
+    }
+    result?;
+    Ok(())
+}
+
+async fn set_image_job_failed(pool: &SqlitePool, job_id: &str, message: &str) -> AppResult<()> {
+    sqlx::query("UPDATE jobs SET status = 'failed', error_message = ?, finished_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
+        .bind(message)
+        .bind(job_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }

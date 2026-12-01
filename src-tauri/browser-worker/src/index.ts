@@ -11,14 +11,17 @@ import {
   type HealthResult,
   type AuthenticationStatusResult,
   type BrowserStateResult,
+  type ImageGenerateResult,
   type ShutdownResult,
   type WorkerFailure,
+  type WorkerProgress,
   type WorkerRequest,
   type WorkerResponse,
 } from "./protocol/types.ts";
 import { writeResponse } from "./protocol/writer.ts";
 
 const browsers = new BrowserManager();
+let activeRequestId: string | null = null;
 
 function diagnostic(message: string): void {
   stderr.write(`stockforge-browser-worker: ${message}\n`);
@@ -98,7 +101,8 @@ function parseRequest(
     candidate.operation !== "browser.start" &&
     candidate.operation !== "browser.status" &&
     candidate.operation !== "browser.auth" &&
-    candidate.operation !== "browser.close"
+    candidate.operation !== "browser.close" &&
+    candidate.operation !== "image.generate"
   ) {
     return {
       response: failure(
@@ -136,8 +140,10 @@ function parseRequest(
   } else {
     const allowedKeys =
       candidate.operation === "browser.start"
-        ? ["profile", "profilePath"]
-        : ["profile"];
+        ? ["profile", "profilePath", "executablePath"]
+        : candidate.operation === "image.generate"
+          ? ["profile", "profilePath", "executablePath", "prompt", "downloadDirectory"]
+          : ["profile"];
     if (Object.keys(payload).some((key) => !allowedKeys.includes(key))) {
       return {
         response: failure(
@@ -169,6 +175,30 @@ function parseRequest(
           ),
         };
       }
+      if (payload.executablePath !== undefined) {
+        if (
+          typeof payload.executablePath !== "string" ||
+          payload.executablePath.trim().length === 0
+        ) {
+          return {
+            response: failure(
+              requestId,
+              "INVALID_EXECUTABLE_PATH",
+              "executablePath must be a non-empty string when provided.",
+            ),
+          };
+        }
+
+        if (!isAbsolute(payload.executablePath)) {
+          return {
+            response: failure(
+              requestId,
+              "INVALID_EXECUTABLE_PATH",
+              "executablePath must be an absolute path.",
+            ),
+          };
+        }
+      }
       if (!isAbsolute(payload.profilePath)) {
         return {
           response: failure(
@@ -179,6 +209,20 @@ function parseRequest(
         };
       }
     }
+    if (candidate.operation === "image.generate") {
+      if (typeof payload.profilePath !== "string" || !isAbsolute(payload.profilePath)) {
+        return { response: failure(requestId, "INVALID_PROFILE_PATH", "profilePath must be an absolute directory path.") };
+      }
+      if (typeof payload.prompt !== "string" || payload.prompt.trim().length === 0) {
+        return { response: failure(requestId, "INVALID_PROMPT", "prompt must be a non-empty string.") };
+      }
+      if (typeof payload.downloadDirectory !== "string" || !isAbsolute(payload.downloadDirectory)) {
+        return { response: failure(requestId, "INVALID_DOWNLOAD_PATH", "downloadDirectory must be an absolute directory path.") };
+      }
+      if (payload.executablePath !== undefined && (typeof payload.executablePath !== "string" || !isAbsolute(payload.executablePath))) {
+        return { response: failure(requestId, "INVALID_EXECUTABLE_PATH", "executablePath must be an absolute path.") };
+      }
+    }
   }
 
   return { request: candidate as unknown as WorkerRequest };
@@ -186,12 +230,14 @@ function parseRequest(
 
 async function handleRequest(
   request: WorkerRequest,
+  reportProgress: (progress: WorkerProgress) => Promise<void> = async () => {},
 ): Promise<
   WorkerResponse<
     | HealthResult
     | ShutdownResult
     | BrowserStateResult
     | AuthenticationStatusResult
+    | ImageGenerateResult
   >
 > {
   if (request.operation === "health") {
@@ -218,12 +264,26 @@ async function handleRequest(
       ? await browsers.start(
           request.payload.profile,
           request.payload.profilePath,
+          request.payload.executablePath,
         )
       : request.operation === "browser.status"
         ? browsers.getState(request.payload.profile)
         : request.operation === "browser.auth"
           ? await browsers.getAuthenticationStatus(request.payload.profile)
-          : await browsers.close(request.payload.profile);
+          : request.operation === "browser.close"
+            ? await browsers.close(request.payload.profile)
+            : await browsers.generateImage(
+                request.payload.profile,
+                request.payload.profilePath,
+                request.payload.prompt,
+                request.payload.downloadDirectory,
+                request.payload.executablePath,
+                async () => reportProgress({
+                  protocolVersion: PROTOCOL_VERSION,
+                  requestId: request.requestId,
+                  progress: "downloading",
+                }),
+              );
   return {
     protocolVersion: PROTOCOL_VERSION,
     requestId: request.requestId,
@@ -243,9 +303,13 @@ async function run(): Promise<void> {
         continue;
       }
 
+      activeRequestId = parsed.request.requestId;
       try {
-        const response = await handleRequest(parsed.request);
+        const response = await handleRequest(parsed.request, (progress) =>
+          writeResponse(stdout, progress),
+        );
         await writeResponse(stdout, response);
+        activeRequestId = null;
         if (parsed.request.operation === "shutdown") {
           shutdownRequested = true;
           break;
@@ -256,6 +320,7 @@ async function run(): Promise<void> {
             stdout,
             failure(parsed.request.requestId, error.code, error.message),
           );
+          activeRequestId = null;
           continue;
         }
         diagnostic("request processing failed");
@@ -267,6 +332,7 @@ async function run(): Promise<void> {
             "Request processing failed.",
           ),
         );
+        activeRequestId = null;
       }
     }
   } finally {
@@ -280,7 +346,18 @@ async function run(): Promise<void> {
 
 process.on("unhandledRejection", () => {
   diagnostic("unexpected asynchronous failure; shutting down");
-  void browsers.shutdown().then(
+  const requestId = activeRequestId;
+  const reportFailure = requestId
+    ? writeResponse(
+        stdout,
+        failure(
+          requestId,
+          "WORKER_UNHANDLED_REJECTION",
+          "The browser worker encountered an unexpected asynchronous failure.",
+        ),
+      )
+    : Promise.resolve();
+  void reportFailure.then(() => browsers.shutdown()).then(
     () => {
       process.exitCode = 1;
     },
@@ -292,5 +369,19 @@ process.on("unhandledRejection", () => {
 
 void run().catch(() => {
   diagnostic("worker terminated after an unexpected failure");
-  process.exitCode = 1;
+  const requestId = activeRequestId;
+  if (!requestId) {
+    process.exitCode = 1;
+    return;
+  }
+  void writeResponse(
+    stdout,
+    failure(
+      requestId,
+      "WORKER_INTERNAL_ERROR",
+      "The browser worker terminated unexpectedly while processing this item.",
+    ),
+  ).finally(() => {
+    process.exitCode = 1;
+  });
 });

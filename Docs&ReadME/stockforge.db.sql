@@ -100,7 +100,7 @@ CREATE TABLE IF NOT EXISTS "assets" (
 	FOREIGN KEY("stock_idea_id") REFERENCES "stock_ideas"("id") ON DELETE SET NULL
 );
 CREATE TABLE IF NOT EXISTS "automation_runs" (
-	"id"	TEXT PRIMARYPRIMARY KEY,
+	"id"	TEXT PRIMARY KEY,
 	"run_type"	TEXT NOT NULL CHECK("run_type" IN ('import', 'processing', 'metadata', 'submission', 'batch', 'other')),
 	"name"	TEXT,
 	"status"	TEXT NOT NULL DEFAULT 'idle' CHECK("status" IN ('idle', 'running', 'waiting', 'pausing', 'paused', 'stopping', 'completed', 'failed', 'cancelled')),

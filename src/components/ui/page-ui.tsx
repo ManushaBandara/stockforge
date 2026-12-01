@@ -99,7 +99,10 @@ export function StatCard({
 
 const statusStyles: Record<string, string> = {
   Ready: "border-emerald-500/20 bg-emerald-500/10 text-emerald-400",
+  Completed: "border-emerald-500/20 bg-emerald-500/10 text-emerald-400",
   Published: "border-emerald-500/20 bg-emerald-500/10 text-emerald-400",
+  Generating: "border-blue-500/20 bg-blue-500/10 text-blue-400",
+  Downloading: "border-blue-500/20 bg-blue-500/10 text-blue-400",
   Processing: "border-blue-500/20 bg-blue-500/10 text-blue-400",
   Queued: "border-blue-500/20 bg-blue-500/10 text-blue-400",
   Draft: "border-slate-500/20 bg-slate-500/10 text-slate-400",

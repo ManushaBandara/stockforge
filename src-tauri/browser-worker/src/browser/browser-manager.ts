@@ -1,10 +1,12 @@
-import { isAbsolute, resolve } from "node:path";
-import { chromium, type BrowserContext } from "playwright";
+import { mkdir } from "node:fs/promises";
+import { basename, extname, isAbsolute, join, resolve } from "node:path";
+import { chromium, type BrowserContext, type Page } from "playwright";
 
 import type {
   AuthenticationStatusResult,
   BrowserProfile,
   BrowserStateResult,
+  ImageGenerateResult,
 } from "../protocol/types.ts";
 
 export type BrowserConnectionState = BrowserStateResult["connectionState"];
@@ -21,11 +23,16 @@ export class BrowserManagerError extends Error {
 
 type ContextLauncher = (
   profilePath: string,
-  options: { headless: false },
+  options: {
+    headless: false;
+    executablePath?: string;
+    channel?: "chrome" | "msedge";
+  },
 ) => Promise<BrowserContext>;
 
 interface ManagedProfile {
   context?: BrowserContext;
+  automationPage?: Page;
   profilePath?: string;
   startup?: Promise<void>;
   closePromise?: Promise<void>;
@@ -60,8 +67,10 @@ export function classifyAuthenticationState(
 
   const expectedDomain =
     profile === "chatgpt"
-      ? hostname === "chatgpt.com" || hostname.endsWith(".chatgpt.com") ||
-        hostname === "openai.com" || hostname.endsWith(".openai.com")
+      ? hostname === "chatgpt.com" ||
+        hostname.endsWith(".chatgpt.com") ||
+        hostname === "openai.com" ||
+        hostname.endsWith(".openai.com")
       : hostname === "gemini.google.com" || hostname === "accounts.google.com";
   if (!expectedDomain || observation.loading) {
     return "unknown";
@@ -88,9 +97,7 @@ export function classifyAuthenticationState(
   );
   const authenticated = buttons.some((control) =>
     profile === "chatgpt"
-      ? /^(?:open )?(?:user|profile|account) menu$/i.test(
-          control.name.trim(),
-        )
+      ? /^(?:open )?(?:user|profile|account) menu$/i.test(control.name.trim())
       : /^google account(?:\s*[:(].*)?$/i.test(control.name.trim()),
   );
 
@@ -133,6 +140,7 @@ export class BrowserManager {
 
   async getAuthenticationStatus(
     profile: BrowserProfile,
+    targetPage?: Page,
   ): Promise<AuthenticationStatusResult> {
     const unknown: AuthenticationStatusResult = {
       provider: profile,
@@ -149,7 +157,9 @@ export class BrowserManager {
       if (browser && !browser.isConnected()) {
         return unknown;
       }
-      const pages = context.pages().filter((page) => !page.isClosed());
+      const pages = targetPage
+        ? [targetPage]
+        : context.pages().filter((page) => !page.isClosed());
       if (pages.length !== 1) {
         return unknown;
       }
@@ -188,6 +198,7 @@ export class BrowserManager {
   async start(
     profile: BrowserProfile,
     profilePath: string,
+    executablePath?: string,
   ): Promise<BrowserStateResult> {
     if (this.closing) {
       throw new BrowserManagerError(
@@ -215,7 +226,7 @@ export class BrowserManager {
     const managed = this.getOrCreateProfile(profile);
     if (managed.closePromise) {
       await managed.closePromise;
-      return this.start(profile, profilePath);
+      return this.start(profile, profilePath, executablePath);
     }
     if (managed.context && managed.state === "connected") {
       return this.getState(profile);
@@ -248,6 +259,7 @@ export class BrowserManager {
       profile,
       normalizedPath,
       managed,
+      executablePath,
     ).finally(() => {
       if (managed.startup === startup) {
         managed.startup = undefined;
@@ -272,6 +284,108 @@ export class BrowserManager {
     return this.getState(profile);
   }
 
+  async generateImage(
+    profile: BrowserProfile,
+    profilePath: string,
+    prompt: string,
+    downloadDirectory: string,
+    executablePath?: string,
+    onDownloading?: () => Promise<void>,
+  ): Promise<ImageGenerateResult> {
+    if (!prompt.trim()) {
+      throw new BrowserManagerError("INVALID_PROMPT", "Image prompt is empty.");
+    }
+    if (!isAbsolute(downloadDirectory)) {
+      throw new BrowserManagerError(
+        "INVALID_DOWNLOAD_PATH",
+        "Download directory must be absolute.",
+      );
+    }
+
+    await this.start(profile, profilePath, executablePath);
+    const managed = this.profiles.get(profile);
+    const context = managed?.context;
+    if (!context) {
+      throw new BrowserManagerError("BROWSER_UNAVAILABLE", "Browser is unavailable.");
+    }
+    const page = managed.automationPage && !managed.automationPage.isClosed()
+      ? managed.automationPage
+      : await context.newPage();
+    managed.automationPage = page;
+    const siteUrl = profile === "chatgpt"
+      ? "https://chatgpt.com/"
+      : "https://gemini.google.com/app";
+
+    try {
+      await page.goto(siteUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      const authentication = await this.getAuthenticationStatus(profile, page);
+      if (authentication.authenticationState !== "authenticated") {
+        throw new BrowserManagerError(
+          "AUTHENTICATION_REQUIRED",
+          `Sign in to ${profile === "chatgpt" ? "ChatGPT" : "Gemini"} in the opened browser, then retry.`,
+        );
+      }
+
+      const createImageButton = page.getByRole("button", { name: /create images?/i }).last();
+      const toolsButton = page.getByRole("button", { name: /tools/i }).last();
+      if (await createImageButton.isVisible().catch(() => false)) {
+        await createImageButton.click();
+      } else if (await toolsButton.isVisible().catch(() => false)) {
+        await toolsButton.click();
+        const imageMenuItem = page.getByRole("menuitem", { name: /create image/i }).last();
+        await imageMenuItem.waitFor({ state: "visible", timeout: 10_000 });
+        await imageMenuItem.click();
+      } else {
+        throw new BrowserManagerError(
+          "IMAGE_TOOL_UNAVAILABLE",
+          `The ${profile === "chatgpt" ? "ChatGPT" : "Gemini"} image-generation control is unavailable.`,
+        );
+      }
+
+      const images = profile === "chatgpt"
+        ? page.locator('[data-message-author-role="assistant"] img')
+        : page.locator("model-response img, .response-container img");
+      const imageCount = await images.count();
+      const composer = page.getByRole("textbox").last();
+      await composer.waitFor({ state: "visible", timeout: 30_000 });
+      await composer.fill(prompt);
+      await composer.press("Enter");
+      const generatedImage = images.last();
+      await page.waitForFunction(
+        ({ selector, previousCount }) => document.querySelectorAll(selector).length > previousCount,
+        {
+          selector: profile === "chatgpt"
+            ? '[data-message-author-role="assistant"] img'
+            : "model-response img, .response-container img",
+          previousCount: imageCount,
+        },
+        { timeout: 180_000 },
+      );
+      await generatedImage.waitFor({ state: "visible", timeout: 20_000 });
+      await generatedImage.click();
+
+      const downloadButton = page.getByRole("button", { name: /download/i }).last();
+      await downloadButton.waitFor({ state: "visible", timeout: 20_000 });
+      await mkdir(downloadDirectory, { recursive: true });
+      const downloadPromise = page.waitForEvent("download", { timeout: 45_000 });
+      await onDownloading?.();
+      await downloadButton.click();
+      const download = await downloadPromise;
+      const extension = extname(download.suggestedFilename()) || ".png";
+      const safeExtension = /^\.[a-z0-9]{2,5}$/i.test(extension) ? extension : ".png";
+      const filePath = join(downloadDirectory, `${basename(profile)}-${crypto.randomUUID()}${safeExtension}`);
+      await download.saveAs(filePath);
+      return { filePath };
+    } catch (error) {
+      if (error instanceof BrowserManagerError) throw error;
+      throw new BrowserManagerError(
+        "IMAGE_GENERATION_FAILED",
+        "Image generation or download failed. Check the browser session and try again.",
+        { cause: error },
+      );
+    }
+  }
+
   async shutdown(): Promise<void> {
     if (!this.shutdownPromise) {
       this.closing = true;
@@ -286,10 +400,14 @@ export class BrowserManager {
     profile: BrowserProfile,
     profilePath: string,
     managed: ManagedProfile,
+    executablePath?: string,
   ): Promise<void> {
     let context: BrowserContext | undefined;
     try {
-      context = await this.launchContext(profilePath, { headless: false });
+      context = await this.launchContext(profilePath, {
+        headless: false,
+        ...(executablePath ? { executablePath } : {}),
+      });
       if (this.closing) {
         await context.close();
         throw new BrowserManagerError(
@@ -303,6 +421,7 @@ export class BrowserManager {
       context.on("close", () => {
         if (managed.context === context) {
           managed.context = undefined;
+          managed.automationPage = undefined;
           managed.profilePath = undefined;
           managed.state = "closed";
         }
@@ -312,6 +431,7 @@ export class BrowserManager {
       browser?.on("disconnected", () => {
         if (managed.context === context) {
           managed.context = undefined;
+          managed.automationPage = undefined;
           managed.profilePath = undefined;
           managed.state = "disconnected";
         }
@@ -321,7 +441,15 @@ export class BrowserManager {
         profile === "chatgpt"
           ? "https://chatgpt.com/"
           : "https://gemini.google.com/app";
-      const page = context.pages()[0] ?? (await context.newPage());
+      const page =
+        context.pages().find((candidate) => {
+          try {
+            return candidate.url() === "about:blank";
+          } catch {
+            return false;
+          }
+        }) ?? (await context.newPage());
+      managed.automationPage = page;
       await page.goto(url, { waitUntil: "domcontentloaded" });
     } catch (error) {
       if (context) {
@@ -332,6 +460,7 @@ export class BrowserManager {
         }
       }
       managed.context = undefined;
+      managed.automationPage = undefined;
       managed.profilePath = undefined;
       managed.state = this.closing ? "closed" : "failed";
       if (error instanceof BrowserManagerError) {
@@ -361,11 +490,13 @@ export class BrowserManager {
       } finally {
         if (managed.context === context) {
           managed.context = undefined;
+          managed.automationPage = undefined;
           managed.profilePath = undefined;
           managed.state = "closed";
         }
       }
     } else if (managed.state !== "failed" && managed.state !== "disconnected") {
+      managed.automationPage = undefined;
       managed.profilePath = undefined;
       managed.state = "closed";
     }

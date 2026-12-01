@@ -120,6 +120,7 @@ pub fn run() {
             commands::stock_ideas::create_stock_idea,
             commands::stock_ideas::get_stock_ideas,
             commands::metadata_studio::get_metadata_studio_data,
+            commands::metadata_studio::generate_metadata_studio_images,
             commands::metadata_studio::import_manual_image,
             commands::batches::create_batch,
             commands::batches::get_batches,

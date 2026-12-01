@@ -168,6 +168,22 @@ test("browser start validates provider and absolute profile path", async () => {
   assert.deepEqual(await worker.closed, [0, null]);
 });
 
+test("image generation validates its absolute download directory", async () => {
+  const worker = startWorker();
+  const response = await worker.send(
+    request("image-path", "image.generate", {
+      profile: "chatgpt",
+      profilePath: resolve(tmpdir(), "stockforge-chatgpt-profile"),
+      prompt: "A still life of a glass vase",
+      downloadDirectory: "relative-downloads",
+    }),
+  );
+
+  assert.equal(response.error.code, "INVALID_DOWNLOAD_PATH");
+  await worker.send(request("shutdown", "shutdown"));
+  assert.deepEqual(await worker.closed, [0, null]);
+});
+
 test("browser status reports lifecycle state without authentication claims", async () => {
   const worker = startWorker();
   const response = await worker.send(

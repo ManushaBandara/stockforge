@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:browser-worker": "npm --prefix src-tauri/browser-worker run build",
     "preview": "vite preview",
     "tauri": "tauri"
   },

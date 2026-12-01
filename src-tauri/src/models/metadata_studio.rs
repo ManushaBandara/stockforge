@@ -6,6 +6,7 @@ pub struct MetadataStudioImage {
     pub asset_id: String,
     pub image_path: Option<String>,
     pub image_generation_status: String,
+    pub image_generation_provider: Option<String>,
     pub is_selected: bool,
     pub status: String,
     pub created_at: String,
@@ -46,4 +47,13 @@ pub struct MetadataStudioUpdate {
     pub description: String,
     pub keywords: Vec<String>,
     pub image_prompt: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageGenerationOutcome {
+    pub id: String,
+    pub status: String,
+    pub provider: Option<String>,
+    pub error: Option<String>,
 }

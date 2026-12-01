@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.stockforge.desktop",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run build:browser-worker && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && npm run build:browser-worker",
     "frontendDist": "../dist"
   },
   "app": {
@@ -37,6 +37,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": [
+      "browser-worker/dist",
+      "browser-worker/package.json",
+      "browser-worker/node_modules/playwright",
+      "browser-worker/node_modules/playwright-core"
+    ],
     "icon": ["icons/icon.icns", "icons/icon.ico"]
   }
 }

@@ -30,6 +30,7 @@ interface MetadataStudioImage {
   assetId: string;
   imagePath: string | null;
   imageGenerationStatus: string;
+  imageGenerationProvider: string | null;
   isSelected: boolean;
   status: string;
   createdAt: string;
@@ -58,6 +59,13 @@ interface MetadataStudioData {
   total: number;
   missingImages: number;
   imagesReady: number;
+}
+
+interface ImageGenerationOutcome {
+  id: string;
+  status: string;
+  provider: string | null;
+  error: string | null;
 }
 
 function formatDate(value: string) {
@@ -91,14 +99,14 @@ function hasImage(item: MetadataStudioItem) {
 }
 
 function getImageStatus(item: MetadataStudioItem) {
-  if (hasImage(item)) return "Ready";
-
   const statuses = item.images.map((image) => image.imageGenerationStatus);
 
+  if (statuses.includes("completed")) return "Completed";
+  if (hasImage(item)) return "Ready";
+
   if (statuses.includes("running")) return "Generating";
-  if (statuses.includes("queued") || statuses.includes("pending")) {
-    return "Queued";
-  }
+  if (statuses.includes("waiting")) return "Downloading";
+  if (statuses.includes("queued") || statuses.includes("pending")) return "Pending";
   if (statuses.includes("failed")) return "Failed";
 
   return "Missing image";
@@ -208,6 +216,19 @@ export default function MetadataPage() {
   }, [items, search, activeTab]);
 
   const [isGenerating, setIsGenerating] = useState(false);
+  const [generationResults, setGenerationResults] = useState<
+    ImageGenerationOutcome[]
+  >([]);
+
+  useEffect(() => {
+    if (!isGenerating) return;
+    const timer = window.setInterval(() => {
+      void invoke<MetadataStudioData>("get_metadata_studio_data")
+        .then(setData)
+        .catch(() => undefined);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [isGenerating]);
 
   const selectedAsset =
     filteredItems.find((item) => item.id === selectedId) ??
@@ -399,6 +420,39 @@ export default function MetadataPage() {
 
   function clearSelection() {
     setSelectedIds(new Set());
+  }
+
+  async function handleGenerateSelectedImages() {
+    const ids = [...selectedIds].filter((id) =>
+      items.some(
+        (item) =>
+          item.id === id && item.source === "generated" && !hasImage(item),
+      ),
+    );
+    if (ids.length === 0 || isGenerating) return;
+
+    setIsGenerating(true);
+    setGenerationResults([]);
+    try {
+      const results = await invoke<ImageGenerationOutcome[]>(
+        "generate_metadata_studio_images",
+        { selectedIds: ids },
+      );
+      setGenerationResults(results);
+      await loadMetadataStudio();
+      const completed = results.filter((result) => result.status === "completed").length;
+      const failed = results.length - completed;
+      if (completed > 0) {
+        toast.success(`${completed} image${completed === 1 ? "" : "s"} generated.`);
+      }
+      if (failed > 0) {
+        toast.error(`${failed} image${failed === 1 ? "" : "s"} failed. See item details.`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsGenerating(false);
+    }
   }
   console.log("Selected image path:", selectedImage?.imagePath);
   return (
@@ -929,6 +983,11 @@ export default function MetadataPage() {
 
                     <StatusBadge status={getImageStatus(selectedAsset)} />
                   </div>
+                  {selectedImage?.imageGenerationProvider && (
+                    <p className="mt-2 text-xs text-slate-400">
+                      Generated with {selectedImage.imageGenerationProvider === "chatgpt" ? "ChatGPT" : "Gemini"}
+                    </p>
+                  )}
                 </>
               ) : (
                 <p className="text-xs text-slate-500">
@@ -955,7 +1014,7 @@ export default function MetadataPage() {
 
             <button
               type="button"
-              //onClick={handleGenerateSelectedImages}
+              onClick={handleGenerateSelectedImages}
               disabled={selectedMissingCount === 0 || isGenerating}
               className={`${buttonClass} w-full flex items-center justify-center gap-2 text-center disabled:cursor-not-allowed disabled:opacity-40`}
             >
@@ -966,6 +1025,21 @@ export default function MetadataPage() {
               )}
               {isGenerating ? "Generating..." : "Generate images"}
             </button>
+            {generationResults.length > 0 && (
+              <div className="mt-3 space-y-2 border-t border-[#272B35] pt-3">
+                {generationResults.map((result) => {
+                  const item = items.find((candidate) => candidate.id === result.id);
+                  return (
+                    <div key={result.id} className="text-xs">
+                      <p className={result.status === "completed" ? "text-emerald-400" : "text-red-400"}>
+                        {item?.name ?? result.id}: {result.status === "completed" ? `Completed with ${result.provider}` : "Failed"}
+                      </p>
+                      {result.error && <p className="mt-1 break-words text-red-300">{result.error}</p>}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
             {selectedMissingCount > 0 && (
               <button
                 type="button"

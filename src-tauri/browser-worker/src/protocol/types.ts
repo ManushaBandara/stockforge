@@ -6,7 +6,8 @@ export type WorkerOperation =
   | "browser.start"
   | "browser.status"
   | "browser.auth"
-  | "browser.close";
+  | "browser.close"
+  | "image.generate";
 export type EmptyPayload = Record<string, never>;
 export type BrowserProfile = "chatgpt" | "gemini";
 
@@ -35,7 +36,11 @@ export interface BrowserStartRequest {
   protocolVersion: typeof PROTOCOL_VERSION;
   requestId: string;
   operation: "browser.start";
-  payload: { profile: BrowserProfile; profilePath: string };
+  payload: {
+    profile: BrowserProfile;
+    profilePath: string;
+    executablePath?: string;
+  };
 }
 
 export interface BrowserStatusRequest {
@@ -52,13 +57,27 @@ export interface BrowserCloseRequest {
   payload: { profile: BrowserProfile };
 }
 
+export interface ImageGenerateRequest {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  requestId: string;
+  operation: "image.generate";
+  payload: {
+    profile: BrowserProfile;
+    profilePath: string;
+    prompt: string;
+    downloadDirectory: string;
+    executablePath?: string;
+  };
+}
+
 export type WorkerRequest =
   | HealthRequest
   | ShutdownRequest
   | BrowserStartRequest
   | BrowserStatusRequest
   | BrowserAuthenticationRequest
-  | BrowserCloseRequest;
+  | BrowserCloseRequest
+  | ImageGenerateRequest;
 
 export interface WorkerSuccess<T extends object = Record<string, never>> {
   protocolVersion: typeof PROTOCOL_VERSION;
@@ -77,9 +96,16 @@ export interface WorkerFailure {
   };
 }
 
+export interface WorkerProgress {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  requestId: string;
+  progress: "downloading";
+}
+
 export type WorkerResponse<T extends object = Record<string, never>> =
   | WorkerSuccess<T>
-  | WorkerFailure;
+  | WorkerFailure
+  | WorkerProgress;
 
 export interface HealthResult {
   status: "ready";
@@ -106,4 +132,8 @@ export interface BrowserStateResult {
 export interface AuthenticationStatusResult {
   provider: BrowserProfile;
   authenticationState: "authenticated" | "unauthenticated" | "unknown";
+}
+
+export interface ImageGenerateResult {
+  filePath: string;
 }

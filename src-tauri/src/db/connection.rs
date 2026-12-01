@@ -50,5 +50,19 @@ pub async fn create_pool() -> Result<SqlitePool, sqlx::Error> {
         .await?;
     }
 
+    let automation_runs_id_is_primary_key: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('automation_runs') WHERE name = 'id' AND pk = 1)",
+    )
+    .fetch_one(&pool)
+    .await?;
+
+    if !automation_runs_id_is_primary_key {
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_automation_runs_id_unique_repair ON automation_runs(id)",
+        )
+        .execute(&pool)
+        .await?;
+    }
+
     Ok(pool)
 }
