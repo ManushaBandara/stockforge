@@ -2,9 +2,7 @@ use crate::services::ai;
 use tauri::command;
 
 #[command]
-pub async fn generate_ai_content(
-    prompt: String,
-) -> Result<ai::GeminiGeneration, String> {
+pub async fn generate_ai_content(prompt: String) -> Result<ai::GeminiGeneration, String> {
     if prompt.trim().is_empty() {
         return Err("Prompt cannot be empty".to_string());
     }

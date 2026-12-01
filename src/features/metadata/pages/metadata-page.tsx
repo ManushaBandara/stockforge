@@ -106,7 +106,8 @@ function getImageStatus(item: MetadataStudioItem) {
 
   if (statuses.includes("running")) return "Generating";
   if (statuses.includes("waiting")) return "Downloading";
-  if (statuses.includes("queued") || statuses.includes("pending")) return "Pending";
+  if (statuses.includes("queued") || statuses.includes("pending"))
+    return "Pending";
   if (statuses.includes("failed")) return "Failed";
 
   return "Missing image";
@@ -440,13 +441,19 @@ export default function MetadataPage() {
       );
       setGenerationResults(results);
       await loadMetadataStudio();
-      const completed = results.filter((result) => result.status === "completed").length;
+      const completed = results.filter(
+        (result) => result.status === "completed",
+      ).length;
       const failed = results.length - completed;
       if (completed > 0) {
-        toast.success(`${completed} image${completed === 1 ? "" : "s"} generated.`);
+        toast.success(
+          `${completed} image${completed === 1 ? "" : "s"} generated.`,
+        );
       }
       if (failed > 0) {
-        toast.error(`${failed} image${failed === 1 ? "" : "s"} failed. See item details.`);
+        toast.error(
+          `${failed} image${failed === 1 ? "" : "s"} failed. See item details.`,
+        );
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -985,7 +992,10 @@ export default function MetadataPage() {
                   </div>
                   {selectedImage?.imageGenerationProvider && (
                     <p className="mt-2 text-xs text-slate-400">
-                      Generated with {selectedImage.imageGenerationProvider === "chatgpt" ? "ChatGPT" : "Gemini"}
+                      Generated with{" "}
+                      {selectedImage.imageGenerationProvider === "chatgpt"
+                        ? "ChatGPT"
+                        : "Gemini"}
                     </p>
                   )}
                 </>
@@ -1028,13 +1038,28 @@ export default function MetadataPage() {
             {generationResults.length > 0 && (
               <div className="mt-3 space-y-2 border-t border-[#272B35] pt-3">
                 {generationResults.map((result) => {
-                  const item = items.find((candidate) => candidate.id === result.id);
+                  const item = items.find(
+                    (candidate) => candidate.id === result.id,
+                  );
                   return (
                     <div key={result.id} className="text-xs">
-                      <p className={result.status === "completed" ? "text-emerald-400" : "text-red-400"}>
-                        {item?.name ?? result.id}: {result.status === "completed" ? `Completed with ${result.provider}` : "Failed"}
+                      <p
+                        className={
+                          result.status === "completed"
+                            ? "text-emerald-400"
+                            : "text-red-400"
+                        }
+                      >
+                        {item?.name ?? result.id}:{" "}
+                        {result.status === "completed"
+                          ? `Completed with ${result.provider}`
+                          : "Failed"}
                       </p>
-                      {result.error && <p className="mt-1 break-words text-red-300">{result.error}</p>}
+                      {result.error && (
+                        <p className="mt-1 break-words text-red-300">
+                          {result.error}
+                        </p>
+                      )}
                     </div>
                   );
                 })}

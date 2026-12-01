@@ -142,7 +142,13 @@ function parseRequest(
       candidate.operation === "browser.start"
         ? ["profile", "profilePath", "executablePath"]
         : candidate.operation === "image.generate"
-          ? ["profile", "profilePath", "executablePath", "prompt", "downloadDirectory"]
+          ? [
+              "profile",
+              "profilePath",
+              "executablePath",
+              "prompt",
+              "downloadDirectory",
+            ]
           : ["profile"];
     if (Object.keys(payload).some((key) => !allowedKeys.includes(key))) {
       return {
@@ -210,17 +216,54 @@ function parseRequest(
       }
     }
     if (candidate.operation === "image.generate") {
-      if (typeof payload.profilePath !== "string" || !isAbsolute(payload.profilePath)) {
-        return { response: failure(requestId, "INVALID_PROFILE_PATH", "profilePath must be an absolute directory path.") };
+      if (
+        typeof payload.profilePath !== "string" ||
+        !isAbsolute(payload.profilePath)
+      ) {
+        return {
+          response: failure(
+            requestId,
+            "INVALID_PROFILE_PATH",
+            "profilePath must be an absolute directory path.",
+          ),
+        };
       }
-      if (typeof payload.prompt !== "string" || payload.prompt.trim().length === 0) {
-        return { response: failure(requestId, "INVALID_PROMPT", "prompt must be a non-empty string.") };
+      if (
+        typeof payload.prompt !== "string" ||
+        payload.prompt.trim().length === 0
+      ) {
+        return {
+          response: failure(
+            requestId,
+            "INVALID_PROMPT",
+            "prompt must be a non-empty string.",
+          ),
+        };
       }
-      if (typeof payload.downloadDirectory !== "string" || !isAbsolute(payload.downloadDirectory)) {
-        return { response: failure(requestId, "INVALID_DOWNLOAD_PATH", "downloadDirectory must be an absolute directory path.") };
+      if (
+        typeof payload.downloadDirectory !== "string" ||
+        !isAbsolute(payload.downloadDirectory)
+      ) {
+        return {
+          response: failure(
+            requestId,
+            "INVALID_DOWNLOAD_PATH",
+            "downloadDirectory must be an absolute directory path.",
+          ),
+        };
       }
-      if (payload.executablePath !== undefined && (typeof payload.executablePath !== "string" || !isAbsolute(payload.executablePath))) {
-        return { response: failure(requestId, "INVALID_EXECUTABLE_PATH", "executablePath must be an absolute path.") };
+      if (
+        payload.executablePath !== undefined &&
+        (typeof payload.executablePath !== "string" ||
+          !isAbsolute(payload.executablePath))
+      ) {
+        return {
+          response: failure(
+            requestId,
+            "INVALID_EXECUTABLE_PATH",
+            "executablePath must be an absolute path.",
+          ),
+        };
       }
     }
   }
@@ -278,11 +321,12 @@ async function handleRequest(
                 request.payload.prompt,
                 request.payload.downloadDirectory,
                 request.payload.executablePath,
-                async () => reportProgress({
-                  protocolVersion: PROTOCOL_VERSION,
-                  requestId: request.requestId,
-                  progress: "downloading",
-                }),
+                async () =>
+                  reportProgress({
+                    protocolVersion: PROTOCOL_VERSION,
+                    requestId: request.requestId,
+                    progress: "downloading",
+                  }),
               );
   return {
     protocolVersion: PROTOCOL_VERSION,
@@ -357,14 +401,16 @@ process.on("unhandledRejection", () => {
         ),
       )
     : Promise.resolve();
-  void reportFailure.then(() => browsers.shutdown()).then(
-    () => {
-      process.exitCode = 1;
-    },
-    () => {
-      process.exitCode = 1;
-    },
-  );
+  void reportFailure
+    .then(() => browsers.shutdown())
+    .then(
+      () => {
+        process.exitCode = 1;
+      },
+      () => {
+        process.exitCode = 1;
+      },
+    );
 });
 
 void run().catch(() => {

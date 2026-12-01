@@ -932,7 +932,8 @@ fn run_image_worker(
                 || diagnostic.contains("experimental-strip-types")
             {
                 "the Node.js runtime does not support this worker"
-            } else if diagnostic.contains("stockforge-browser-worker: unexpected asynchronous failure")
+            } else if diagnostic
+                .contains("stockforge-browser-worker: unexpected asynchronous failure")
                 || diagnostic.contains("stockforge-browser-worker: worker terminated")
             {
                 "the browser worker encountered an internal asynchronous failure"

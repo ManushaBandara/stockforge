@@ -306,18 +306,26 @@ export class BrowserManager {
     const managed = this.profiles.get(profile);
     const context = managed?.context;
     if (!context) {
-      throw new BrowserManagerError("BROWSER_UNAVAILABLE", "Browser is unavailable.");
+      throw new BrowserManagerError(
+        "BROWSER_UNAVAILABLE",
+        "Browser is unavailable.",
+      );
     }
-    const page = managed.automationPage && !managed.automationPage.isClosed()
-      ? managed.automationPage
-      : await context.newPage();
+    const page =
+      managed.automationPage && !managed.automationPage.isClosed()
+        ? managed.automationPage
+        : await context.newPage();
     managed.automationPage = page;
-    const siteUrl = profile === "chatgpt"
-      ? "https://chatgpt.com/"
-      : "https://gemini.google.com/app";
+    const siteUrl =
+      profile === "chatgpt"
+        ? "https://chatgpt.com/"
+        : "https://gemini.google.com/app";
 
     try {
-      await page.goto(siteUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      await page.goto(siteUrl, {
+        waitUntil: "domcontentloaded",
+        timeout: 45_000,
+      });
       const authentication = await this.getAuthenticationStatus(profile, page);
       if (authentication.authenticationState !== "authenticated") {
         throw new BrowserManagerError(
@@ -326,13 +334,17 @@ export class BrowserManager {
         );
       }
 
-      const createImageButton = page.getByRole("button", { name: /create images?/i }).last();
+      const createImageButton = page
+        .getByRole("button", { name: /create images?/i })
+        .last();
       const toolsButton = page.getByRole("button", { name: /tools/i }).last();
       if (await createImageButton.isVisible().catch(() => false)) {
         await createImageButton.click();
       } else if (await toolsButton.isVisible().catch(() => false)) {
         await toolsButton.click();
-        const imageMenuItem = page.getByRole("menuitem", { name: /create image/i }).last();
+        const imageMenuItem = page
+          .getByRole("menuitem", { name: /create image/i })
+          .last();
         await imageMenuItem.waitFor({ state: "visible", timeout: 10_000 });
         await imageMenuItem.click();
       } else {
@@ -342,9 +354,10 @@ export class BrowserManager {
         );
       }
 
-      const images = profile === "chatgpt"
-        ? page.locator('[data-message-author-role="assistant"] img')
-        : page.locator("model-response img, .response-container img");
+      const images =
+        profile === "chatgpt"
+          ? page.locator('[data-message-author-role="assistant"] img')
+          : page.locator("model-response img, .response-container img");
       const imageCount = await images.count();
       const composer = page.getByRole("textbox").last();
       await composer.waitFor({ state: "visible", timeout: 30_000 });
@@ -352,11 +365,13 @@ export class BrowserManager {
       await composer.press("Enter");
       const generatedImage = images.last();
       await page.waitForFunction(
-        ({ selector, previousCount }) => document.querySelectorAll(selector).length > previousCount,
+        ({ selector, previousCount }) =>
+          document.querySelectorAll(selector).length > previousCount,
         {
-          selector: profile === "chatgpt"
-            ? '[data-message-author-role="assistant"] img'
-            : "model-response img, .response-container img",
+          selector:
+            profile === "chatgpt"
+              ? '[data-message-author-role="assistant"] img'
+              : "model-response img, .response-container img",
           previousCount: imageCount,
         },
         { timeout: 180_000 },
@@ -364,16 +379,25 @@ export class BrowserManager {
       await generatedImage.waitFor({ state: "visible", timeout: 20_000 });
       await generatedImage.click();
 
-      const downloadButton = page.getByRole("button", { name: /download/i }).last();
+      const downloadButton = page
+        .getByRole("button", { name: /download/i })
+        .last();
       await downloadButton.waitFor({ state: "visible", timeout: 20_000 });
       await mkdir(downloadDirectory, { recursive: true });
-      const downloadPromise = page.waitForEvent("download", { timeout: 45_000 });
+      const downloadPromise = page.waitForEvent("download", {
+        timeout: 45_000,
+      });
       await onDownloading?.();
       await downloadButton.click();
       const download = await downloadPromise;
       const extension = extname(download.suggestedFilename()) || ".png";
-      const safeExtension = /^\.[a-z0-9]{2,5}$/i.test(extension) ? extension : ".png";
-      const filePath = join(downloadDirectory, `${basename(profile)}-${crypto.randomUUID()}${safeExtension}`);
+      const safeExtension = /^\.[a-z0-9]{2,5}$/i.test(extension)
+        ? extension
+        : ".png";
+      const filePath = join(
+        downloadDirectory,
+        `${basename(profile)}-${crypto.randomUUID()}${safeExtension}`,
+      );
       await download.saveAs(filePath);
       return { filePath };
     } catch (error) {

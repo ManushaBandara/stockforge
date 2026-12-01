@@ -327,10 +327,7 @@ async function removeProfileDirectoryWithRetries(profilePath) {
       await rm(profilePath, { recursive: true, force: true });
       return;
     } catch (error) {
-      if (
-        !retryableErrors.has(error.code) ||
-        attempt >= maxRetries
-      ) {
+      if (!retryableErrors.has(error.code) || attempt >= maxRetries) {
         throw error;
       }
       await new Promise((resolvePromise) =>
