@@ -450,7 +450,9 @@ export class BrowserManager {
     try {
       context = await this.launchContext(profilePath, {
         headless: false,
-        ...(profileName ? { args: [`--profile-directory=${profileName}`] } : {}),
+        ...(profileName
+          ? { args: [`--profile-directory=${profileName}`] }
+          : {}),
         ...(executablePath ? { executablePath } : {}),
       });
       if (this.closing) {

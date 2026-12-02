@@ -852,7 +852,9 @@ fn resolve_native_browser_profile(browser_id: &str) -> AppResult<(PathBuf, Strin
         let home = std::env::var_os("HOME").ok_or_else(|| {
             AppError::InvalidInput("Could not locate the selected browser profile.".into())
         })?;
-        let base = PathBuf::from(home).join("Library").join("Application Support");
+        let base = PathBuf::from(home)
+            .join("Library")
+            .join("Application Support");
         match browser_id {
             "chrome" => base.join("Google").join("Chrome"),
             "edge" => base.join("Microsoft Edge"),
@@ -1013,8 +1015,7 @@ fn run_image_worker(
             serde_json::Value::String(executable_path.to_string());
     }
     if let Some(profile_name) = profile_name {
-        request["payload"]["profileName"] =
-            serde_json::Value::String(profile_name.to_string());
+        request["payload"]["profileName"] = serde_json::Value::String(profile_name.to_string());
     }
     writeln!(child.stdin.as_mut().unwrap(), "{request}").map_err(|_| {
         "Could not send an image-generation request to the browser worker.".to_string()
