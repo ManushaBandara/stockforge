@@ -30,6 +30,7 @@ interface MetadataStudioImage {
   assetId: string;
   imagePath: string | null;
   imageGenerationStatus: string;
+  imageGenerationStage: string | null;
   imageGenerationProvider: string | null;
   isSelected: boolean;
   status: string;
@@ -100,12 +101,16 @@ function hasImage(item: MetadataStudioItem) {
 
 function getImageStatus(item: MetadataStudioItem) {
   const statuses = item.images.map((image) => image.imageGenerationStatus);
+  const stages = item.images.map((image) => image.imageGenerationStage);
 
   if (statuses.includes("completed")) return "Completed";
   if (hasImage(item)) return "Ready";
 
+  if (stages.includes("waiting-for-login")) return "Waiting for sign-in";
   if (statuses.includes("running")) return "Generating";
-  if (statuses.includes("waiting")) return "Downloading";
+  if (statuses.includes("waiting") && stages.includes("downloading")) {
+    return "Downloading";
+  }
   if (statuses.includes("queued") || statuses.includes("pending"))
     return "Pending";
   if (statuses.includes("failed")) return "Failed";

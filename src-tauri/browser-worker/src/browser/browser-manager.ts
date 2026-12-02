@@ -25,6 +25,7 @@ type ContextLauncher = (
   profilePath: string,
   options: {
     headless: false;
+    args?: string[];
     executablePath?: string;
     channel?: "chrome" | "msedge";
   },
@@ -199,6 +200,7 @@ export class BrowserManager {
     profile: BrowserProfile,
     profilePath: string,
     executablePath?: string,
+    profileName?: string,
   ): Promise<BrowserStateResult> {
     if (this.closing) {
       throw new BrowserManagerError(
@@ -226,7 +228,7 @@ export class BrowserManager {
     const managed = this.getOrCreateProfile(profile);
     if (managed.closePromise) {
       await managed.closePromise;
-      return this.start(profile, profilePath, executablePath);
+      return this.start(profile, profilePath, executablePath, profileName);
     }
     if (managed.context && managed.state === "connected") {
       return this.getState(profile);
@@ -260,6 +262,7 @@ export class BrowserManager {
       normalizedPath,
       managed,
       executablePath,
+      profileName,
     ).finally(() => {
       if (managed.startup === startup) {
         managed.startup = undefined;
@@ -290,7 +293,10 @@ export class BrowserManager {
     prompt: string,
     downloadDirectory: string,
     executablePath?: string,
-    onDownloading?: () => Promise<void>,
+    profileName?: string,
+    onProgress?: (
+      progress: "waiting-for-login" | "generating" | "downloading",
+    ) => Promise<void>,
   ): Promise<ImageGenerateResult> {
     if (!prompt.trim()) {
       throw new BrowserManagerError("INVALID_PROMPT", "Image prompt is empty.");
@@ -302,7 +308,7 @@ export class BrowserManager {
       );
     }
 
-    await this.start(profile, profilePath, executablePath);
+    await this.start(profile, profilePath, executablePath, profileName);
     const managed = this.profiles.get(profile);
     const context = managed?.context;
     if (!context) {
@@ -326,13 +332,26 @@ export class BrowserManager {
         waitUntil: "domcontentloaded",
         timeout: 45_000,
       });
-      const authentication = await this.getAuthenticationStatus(profile, page);
+      let authentication = await this.getAuthenticationStatus(profile, page);
+      if (authentication.authenticationState !== "authenticated") {
+        await onProgress?.("waiting-for-login");
+        const loginDeadline = Date.now() + 10 * 60 * 1000;
+        while (
+          Date.now() < loginDeadline &&
+          !page.isClosed() &&
+          authentication.authenticationState !== "authenticated"
+        ) {
+          await page.waitForTimeout(2000);
+          authentication = await this.getAuthenticationStatus(profile, page);
+        }
+      }
       if (authentication.authenticationState !== "authenticated") {
         throw new BrowserManagerError(
           "AUTHENTICATION_REQUIRED",
-          `Sign in to ${profile === "chatgpt" ? "ChatGPT" : "Gemini"} in the opened browser, then retry.`,
+          `Sign-in to ${profile === "chatgpt" ? "ChatGPT" : "Gemini"} was not completed. The browser was left open for this attempt.`,
         );
       }
+      await onProgress?.("generating");
 
       const createImageButton = page
         .getByRole("button", { name: /create images?/i })
@@ -387,7 +406,7 @@ export class BrowserManager {
       const downloadPromise = page.waitForEvent("download", {
         timeout: 45_000,
       });
-      await onDownloading?.();
+      await onProgress?.("downloading");
       await downloadButton.click();
       const download = await downloadPromise;
       const extension = extname(download.suggestedFilename()) || ".png";
@@ -425,11 +444,13 @@ export class BrowserManager {
     profilePath: string,
     managed: ManagedProfile,
     executablePath?: string,
+    profileName?: string,
   ): Promise<void> {
     let context: BrowserContext | undefined;
     try {
       context = await this.launchContext(profilePath, {
         headless: false,
+        ...(profileName ? { args: [`--profile-directory=${profileName}`] } : {}),
         ...(executablePath ? { executablePath } : {}),
       });
       if (this.closing) {
@@ -492,7 +513,7 @@ export class BrowserManager {
       }
       throw new BrowserManagerError(
         "BROWSER_START_FAILED",
-        "Failed to start the persistent browser context.",
+        "The selected browser profile could not be opened. Close all windows of that browser and try again.",
         { cause: error },
       );
     }

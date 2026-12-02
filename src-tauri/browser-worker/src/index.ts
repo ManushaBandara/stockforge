@@ -146,6 +146,7 @@ function parseRequest(
               "profile",
               "profilePath",
               "executablePath",
+              "profileName",
               "prompt",
               "downloadDirectory",
             ]
@@ -265,6 +266,19 @@ function parseRequest(
           ),
         };
       }
+      if (
+        payload.profileName !== undefined &&
+        (typeof payload.profileName !== "string" ||
+          !/^(?:Default|Profile \d+)$/.test(payload.profileName))
+      ) {
+        return {
+          response: failure(
+            requestId,
+            "INVALID_PROFILE_NAME",
+            "profileName is not a supported browser profile name.",
+          ),
+        };
+      }
     }
   }
 
@@ -321,11 +335,12 @@ async function handleRequest(
                 request.payload.prompt,
                 request.payload.downloadDirectory,
                 request.payload.executablePath,
-                async () =>
+                request.payload.profileName,
+                async (progress) =>
                   reportProgress({
                     protocolVersion: PROTOCOL_VERSION,
                     requestId: request.requestId,
-                    progress: "downloading",
+                    progress,
                   }),
               );
   return {

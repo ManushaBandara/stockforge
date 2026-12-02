@@ -6,6 +6,7 @@ pub struct MetadataStudioImage {
     pub asset_id: String,
     pub image_path: Option<String>,
     pub image_generation_status: String,
+    pub image_generation_stage: Option<String>,
     pub image_generation_provider: Option<String>,
     pub is_selected: bool,
     pub status: String,

@@ -66,6 +66,7 @@ export interface ImageGenerateRequest {
     profilePath: string;
     prompt: string;
     downloadDirectory: string;
+    profileName?: string;
     executablePath?: string;
   };
 }
@@ -99,7 +100,7 @@ export interface WorkerFailure {
 export interface WorkerProgress {
   protocolVersion: typeof PROTOCOL_VERSION;
   requestId: string;
-  progress: "downloading";
+  progress: "waiting-for-login" | "generating" | "downloading";
 }
 
 export type WorkerResponse<T extends object = Record<string, never>> =

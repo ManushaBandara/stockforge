@@ -57,6 +57,16 @@ pub async fn get_metadata_studio_data(pool: &SqlitePool) -> AppResult<MetadataSt
             ) AS image_generation_status,
 
                         (
+                                SELECT json_extract(j.payload_json, '$.stage')
+                                FROM jobs j
+                                WHERE j.asset_id = a.id
+                                    AND j.job_type = 'other'
+                                    AND json_extract(j.payload_json, '$.task') = 'generate_image'
+                                ORDER BY j.created_at DESC
+                                LIMIT 1
+                        ) AS image_generation_stage,
+
+                        (
                                 SELECT json_extract(j.result_json, '$.provider')
                                 FROM jobs j
                                 WHERE j.asset_id = a.id
@@ -135,6 +145,7 @@ pub async fn get_metadata_studio_data(pool: &SqlitePool) -> AppResult<MetadataSt
                 asset_id,
                 image_path: row.try_get("image_path")?,
                 image_generation_status: row.try_get("image_generation_status")?,
+                image_generation_stage: row.try_get("image_generation_stage")?,
                 image_generation_provider: row.try_get("image_generation_provider")?,
                 is_selected: row.try_get::<i64, _>("is_selected")? != 0,
                 status: row.try_get("asset_status")?,
@@ -223,6 +234,7 @@ pub async fn get_metadata_studio_data(pool: &SqlitePool) -> AppResult<MetadataSt
                 asset_id: row.try_get("asset_id")?,
                 image_path: row.try_get("image_path")?,
                 image_generation_status: "not_started".to_string(),
+                image_generation_stage: None,
                 image_generation_provider: None,
                 is_selected: row.try_get::<i64, _>("is_selected")? != 0,
                 status: row.try_get("asset_status")?,
@@ -647,6 +659,11 @@ pub async fn generate_selected_images(
             AppError::InvalidInput("Select a browser in Settings before generating images.".into())
         })?;
     let executable_path = resolve_selected_browser(browser_id)?;
+    let native_profile = if browser_id == "playwright-chromium" {
+        None
+    } else {
+        Some(resolve_native_browser_profile(browser_id)?)
+    };
     let retries = preferences["retryLimit"]
         .as_str()
         .and_then(|value| value.parse::<usize>().ok())
@@ -692,9 +709,17 @@ pub async fn generate_selected_images(
         let temp_dir = std::env::temp_dir().join(format!("stockforge-image-{}", Uuid::new_v4()));
         let mut generated = None;
         let mut last_error = String::from("Image generation failed.");
+        let mut authentication_required = false;
         for (provider, profile) in [("chatgpt", "chatgpt"), ("gemini", "gemini")] {
             for _ in 0..=retries {
                 let download_dir = temp_dir.join(profile);
+                let browser_profile_path = native_profile
+                    .as_ref()
+                    .map(|(path, _)| path.clone())
+                    .unwrap_or_else(|| app_data_dir.join("browser-profiles").join(profile));
+                let browser_profile_name = native_profile
+                    .as_ref()
+                    .map(|(_, profile_name)| profile_name.as_str());
                 sqlx::query("UPDATE jobs SET status = 'running', attempt_count = attempt_count + 1, updated_at = datetime('now') WHERE id = ?")
                         .bind(&job_id)
                         .execute(pool)
@@ -703,8 +728,9 @@ pub async fn generate_selected_images(
                     profile,
                     &prompt,
                     &download_dir,
-                    &app_data_dir.join("browser-profiles").join(profile),
+                    &browser_profile_path,
                     executable_path.as_deref(),
+                    browser_profile_name,
                     worker_dir,
                     pool,
                     &job_id,
@@ -715,10 +741,17 @@ pub async fn generate_selected_images(
                         generated = Some((path, provider));
                         break;
                     }
-                    Err(error) => last_error = error,
+                    Err(error) => {
+                        if let Some(message) = error.strip_prefix("AUTHENTICATION_REQUIRED:") {
+                            authentication_required = true;
+                            last_error = message.to_string();
+                            break;
+                        }
+                        last_error = error;
+                    }
                 }
             }
-            if generated.is_some() {
+            if generated.is_some() || authentication_required {
                 break;
             }
         }
@@ -790,6 +823,83 @@ fn resolve_selected_browser(browser_id: &str) -> AppResult<Option<String>> {
                 "The selected browser is not installed or its executable is unavailable.".into(),
             )
         })
+}
+
+fn resolve_native_browser_profile(browser_id: &str) -> AppResult<(PathBuf, String)> {
+    #[cfg(target_os = "windows")]
+    let browser_root = {
+        let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+            AppError::InvalidInput("Could not locate the selected browser profile.".into())
+        })?;
+        let base = PathBuf::from(local_app_data);
+        match browser_id {
+            "chrome" => base.join("Google").join("Chrome").join("User Data"),
+            "edge" => base.join("Microsoft").join("Edge").join("User Data"),
+            "brave" => base
+                .join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("User Data"),
+            _ => {
+                return Err(AppError::InvalidInput(
+                    "The selected browser profile is unsupported.".into(),
+                ));
+            }
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    let browser_root = {
+        let home = std::env::var_os("HOME").ok_or_else(|| {
+            AppError::InvalidInput("Could not locate the selected browser profile.".into())
+        })?;
+        let base = PathBuf::from(home).join("Library").join("Application Support");
+        match browser_id {
+            "chrome" => base.join("Google").join("Chrome"),
+            "edge" => base.join("Microsoft Edge"),
+            "brave" => base.join("BraveSoftware").join("Brave-Browser"),
+            _ => {
+                return Err(AppError::InvalidInput(
+                    "The selected browser profile is unsupported.".into(),
+                ));
+            }
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    let browser_root = {
+        let home = std::env::var_os("HOME").ok_or_else(|| {
+            AppError::InvalidInput("Could not locate the selected browser profile.".into())
+        })?;
+        let base = PathBuf::from(home).join(".config");
+        match browser_id {
+            "chrome" => base.join("google-chrome"),
+            "edge" => base.join("microsoft-edge"),
+            "brave" => base.join("BraveSoftware").join("Brave-Browser"),
+            _ => {
+                return Err(AppError::InvalidInput(
+                    "The selected browser profile is unsupported.".into(),
+                ));
+            }
+        }
+    };
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    return Err(AppError::InvalidInput(
+        "Native browser profiles are not supported on this operating system.".into(),
+    ));
+
+    if !browser_root.is_dir() {
+        return Err(AppError::InvalidInput(
+            "The selected browser's user profile was not found.".into(),
+        ));
+    }
+    let profile_name = "Default".to_string();
+    if !browser_root.join(&profile_name).is_dir() {
+        return Err(AppError::InvalidInput(
+            "The selected browser's active profile was not found.".into(),
+        ));
+    }
+    Ok((browser_root, profile_name))
 }
 
 async fn prepare_image_job(
@@ -866,6 +976,7 @@ fn run_image_worker(
     download_directory: &Path,
     profile_path: &Path,
     executable_path: Option<&str>,
+    profile_name: Option<&str>,
     worker_dir: &Path,
     pool: &SqlitePool,
     job_id: &str,
@@ -900,6 +1011,10 @@ fn run_image_worker(
     if let Some(executable_path) = executable_path {
         request["payload"]["executablePath"] =
             serde_json::Value::String(executable_path.to_string());
+    }
+    if let Some(profile_name) = profile_name {
+        request["payload"]["profileName"] =
+            serde_json::Value::String(profile_name.to_string());
     }
     writeln!(child.stdin.as_mut().unwrap(), "{request}").map_err(|_| {
         "Could not send an image-generation request to the browser worker.".to_string()
@@ -946,27 +1061,39 @@ fn run_image_worker(
         }
         let value: serde_json::Value = serde_json::from_str(&response_line)
             .map_err(|_| "The browser worker returned an invalid response.".to_string())?;
-        if value["requestId"] == request_id && value["progress"] == "downloading" {
-            let pool = pool.clone();
-            let job_id = job_id.to_string();
-            let _ = tauri::async_runtime::block_on(async move {
-                sqlx::query(
-                    "UPDATE jobs SET status = 'waiting', updated_at = datetime('now') WHERE id = ?",
-                )
-                .bind(job_id)
-                .execute(&pool)
-                .await
-            });
-            continue;
+        if value["requestId"] == request_id {
+            let stage = value["progress"].as_str().unwrap_or_default();
+            if matches!(stage, "waiting-for-login" | "generating" | "downloading") {
+                let status = if stage == "waiting-for-login" || stage == "downloading" {
+                    "waiting"
+                } else {
+                    "running"
+                };
+                let pool = pool.clone();
+                let job_id = job_id.to_string();
+                let _ = tauri::async_runtime::block_on(async move {
+                    sqlx::query("UPDATE jobs SET status = ?, payload_json = json_set(payload_json, '$.stage', ?), updated_at = datetime('now') WHERE id = ?")
+                        .bind(status)
+                        .bind(stage)
+                        .bind(job_id)
+                        .execute(&pool)
+                        .await
+                });
+                continue;
+            }
         }
         break value;
     };
     let _ = child.wait();
     if response["success"] != true {
-        return Err(response["error"]["message"]
+        let message = response["error"]["message"]
             .as_str()
             .unwrap_or("Image generation failed in the browser.")
-            .to_string());
+            .to_string();
+        if response["error"]["code"] == "AUTHENTICATION_REQUIRED" {
+            return Err(format!("AUTHENTICATION_REQUIRED:{message}"));
+        }
+        return Err(message);
     }
     let path = response["result"]["filePath"]
         .as_str()
@@ -986,6 +1113,7 @@ async fn run_image_worker_async(
     download_directory: &Path,
     profile_path: &Path,
     executable_path: Option<&str>,
+    profile_name: Option<&str>,
     worker_dir: &Path,
     pool: &SqlitePool,
     job_id: &str,
@@ -995,6 +1123,7 @@ async fn run_image_worker_async(
     let download_directory = download_directory.to_path_buf();
     let profile_path = profile_path.to_path_buf();
     let executable_path = executable_path.map(str::to_string);
+    let profile_name = profile_name.map(str::to_string);
     let worker_dir = worker_dir.to_path_buf();
     let pool = pool.clone();
     let job_id = job_id.to_string();
@@ -1005,6 +1134,7 @@ async fn run_image_worker_async(
             &download_directory,
             &profile_path,
             executable_path.as_deref(),
+            profile_name.as_deref(),
             &worker_dir,
             &pool,
             &job_id,

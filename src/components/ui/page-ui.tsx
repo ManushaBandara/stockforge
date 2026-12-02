@@ -107,6 +107,7 @@ const statusStyles: Record<string, string> = {
   Queued: "border-blue-500/20 bg-blue-500/10 text-blue-400",
   Draft: "border-slate-500/20 bg-slate-500/10 text-slate-400",
   Pending: "border-amber-500/20 bg-amber-500/10 text-amber-400",
+  "Waiting for sign-in": "border-amber-500/20 bg-amber-500/10 text-amber-400",
   Rejected: "border-red-500/20 bg-red-500/10 text-red-400",
   Failed: "border-red-500/20 bg-red-500/10 text-red-400",
   Submitted: "border-violet-500/20 bg-violet-500/10 text-violet-400",
