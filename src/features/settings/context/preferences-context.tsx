@@ -41,7 +41,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   errorAlerts: true,
   imageGenerationDelay: 30,
   publishingDelay: 30,
-  selectedBrowserId: "playwright-chromium",
+  selectedBrowserId: "brave",
 };
 
 interface PreferencesContextValue {

@@ -856,7 +856,7 @@ export default function SettingsPage() {
               <>
                 <Field
                   label="Browser for Playwright workflows"
-                  description="The selection is saved now; installed-browser launching is a later integration step."
+                  description="Uses the selected browser's saved profile and sign-in session. Close its open windows before generating images."
                 >
                   <select
                     className={inputClass}

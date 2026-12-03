@@ -10,6 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import {
   BrowserManager,
   classifyAuthenticationState,
+  detectImageFormat,
 } from "../dist/browser/browser-manager.js";
 import { chromium } from "playwright";
 import { existsSync } from "node:fs";
@@ -238,11 +239,32 @@ test("repeated and concurrent starts reuse one persistent context", async () => 
   ]);
   assert.equal(launches.length, 1);
   assert.equal(launches[0].path, profilePath);
-  assert.deepEqual(launches[0].options, { headless: false });
+  assert.deepEqual(launches[0].options, {
+    headless: false,
+    args: ["--start-maximized"],
+    viewport: null,
+    slowMo: 100,
+    acceptDownloads: true,
+    timeout: 30_000,
+  });
   assert.ok(
     states.every((state) => state.contextRunning && state.pageAvailable),
   );
   await manager.shutdown();
+});
+
+test("generated image format detection accepts supported signatures only", () => {
+  assert.equal(
+    detectImageFormat(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
+    "png",
+  );
+  assert.equal(detectImageFormat(Buffer.from([0xff, 0xd8, 0xff])), "jpg");
+  assert.equal(detectImageFormat(Buffer.from("RIFFxxxxWEBP")), "webp");
+  assert.equal(detectImageFormat(Buffer.from("GIF89a")), "gif");
+  assert.equal(
+    detectImageFormat(Buffer.from("<html>not an image</html>")),
+    null,
+  );
 });
 
 test("closing one provider leaves the other provider running", async () => {

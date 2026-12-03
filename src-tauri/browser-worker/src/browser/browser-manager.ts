@@ -1,6 +1,12 @@
-import { mkdir } from "node:fs/promises";
-import { basename, extname, isAbsolute, join, resolve } from "node:path";
-import { chromium, type BrowserContext, type Page } from "playwright";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { basename, isAbsolute, join, resolve } from "node:path";
+import {
+  chromium,
+  type BrowserContext,
+  type Download,
+  type Locator,
+  type Page,
+} from "playwright";
 
 import type {
   AuthenticationStatusResult,
@@ -25,11 +31,68 @@ type ContextLauncher = (
   profilePath: string,
   options: {
     headless: false;
-    args?: string[];
+    args: string[];
     executablePath?: string;
     channel?: "chrome" | "msedge";
+    viewport: null;
+    slowMo: number;
+    acceptDownloads: true;
+    timeout: number;
   },
 ) => Promise<BrowserContext>;
+
+type ImageExtension = "png" | "jpg" | "webp" | "gif";
+
+interface GeneratedImage {
+  bytes: Buffer;
+  extension: ImageExtension;
+}
+
+export function detectImageFormat(bytes: Buffer): ImageExtension | null {
+  if (
+    bytes.length >= 8 &&
+    bytes
+      .subarray(0, 8)
+      .equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+  ) {
+    return "png";
+  }
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    return "jpg";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes.toString("ascii", 0, 4) === "RIFF" &&
+    bytes.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    return "webp";
+  }
+  if (
+    bytes.length >= 6 &&
+    ["GIF87a", "GIF89a"].includes(bytes.toString("ascii", 0, 6))
+  ) {
+    return "gif";
+  }
+  return null;
+}
+
+function validateImage(bytes: Buffer): GeneratedImage {
+  if (bytes.length < 1024) {
+    throw new Error(
+      `Downloaded image is suspiciously small (${bytes.length} bytes).`,
+    );
+  }
+  const extension = detectImageFormat(bytes);
+  if (!extension) {
+    throw new Error("Downloaded content is not a recognized image.");
+  }
+  return { bytes, extension };
+}
 
 interface ManagedProfile {
   context?: BrowserContext;
@@ -106,6 +169,200 @@ export function classifyAuthenticationState(
     return "unknown";
   }
   return authenticated ? "authenticated" : "unauthenticated";
+}
+
+async function detectHumanVerification(page: Page): Promise<boolean> {
+  const url = page.url().toLowerCase();
+  if (/(?:challenge|captcha|verify)/.test(url)) {
+    return true;
+  }
+  const body = await page.locator("body").innerText().catch(() => "");
+  return /verify you are human|confirm you.re not a robot|complete the captcha|unusual activity|security verification/i.test(
+    body,
+  );
+}
+
+async function waitForGeneratedImage(
+  page: Page,
+  profile: BrowserProfile,
+  previousSources: Set<string>,
+): Promise<Locator> {
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    if (await detectHumanVerification(page)) {
+      throw new BrowserManagerError(
+        "HUMAN_VERIFICATION_REQUIRED",
+        "Complete the verification manually in the open browser, then retry image generation.",
+      );
+    }
+
+    const images = page.locator("img");
+    const count = await images.count().catch(() => 0);
+    for (let index = count - 1; index >= 0; index--) {
+      const image = images.nth(index);
+      const details = await image
+        .evaluate((element) => {
+          if (!(element instanceof HTMLImageElement)) return null;
+          const rect = element.getBoundingClientRect();
+          return {
+            alt: element.alt,
+            src: element.currentSrc || element.src,
+            width: element.naturalWidth,
+            height: element.naturalHeight,
+            complete: element.complete,
+            visible:
+              rect.width > 0 &&
+              rect.height > 0 &&
+              getComputedStyle(element).visibility !== "hidden" &&
+              getComputedStyle(element).display !== "none",
+            inAssistantContent: Boolean(
+              element.closest(
+                '[data-message-author-role="assistant"], model-response, .response-container',
+              ),
+            ),
+          };
+        })
+        .catch(() => null);
+
+      if (
+        !details ||
+        !details.src ||
+        !details.complete ||
+        !details.visible ||
+        details.width < 256 ||
+        details.height < 256
+      ) {
+        continue;
+      }
+
+      const isNewImage = !previousSources.has(details.src);
+      const generatedAlt =
+        isNewImage && /^generated image\b/i.test(details.alt.trim());
+      const newAssistantImage =
+        isNewImage &&
+        (details.inAssistantContent || profile === "gemini");
+      if (generatedAlt || newAssistantImage) {
+        return image;
+      }
+    }
+
+    await page.waitForTimeout(1_500);
+  }
+  throw new BrowserManagerError(
+    "IMAGE_GENERATION_TIMEOUT",
+    "Timed out waiting for the generated image. Check the open browser and try again.",
+  );
+}
+
+async function tryDownloadButton(
+  page: Page,
+  image: Locator,
+): Promise<GeneratedImage | null> {
+  const scopes = [
+    image.locator("xpath=.."),
+    image.locator("xpath=../.."),
+    image.locator("xpath=../../.."),
+  ];
+
+  for (const scope of scopes) {
+    const controls = [
+      scope.getByRole("button", { name: /download/i }),
+      scope.locator('button[aria-label*="download" i]'),
+      scope.locator("a[download]"),
+    ];
+    for (const controlLocator of controls) {
+      const count = await controlLocator.count().catch(() => 0);
+      for (let index = 0; index < count; index++) {
+        const control = controlLocator.nth(index);
+        if (!(await control.isVisible().catch(() => false))) continue;
+
+        let downloadPromise: Promise<Download> | undefined;
+        try {
+          downloadPromise = page.waitForEvent("download", { timeout: 10_000 });
+          await control.click({ timeout: 3_000 });
+          const download = await downloadPromise;
+          const temporaryPath = await download.path();
+          if (temporaryPath) {
+            return validateImage(await readFile(temporaryPath));
+          }
+        } catch {
+          if (downloadPromise) void downloadPromise.catch(() => undefined);
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function readImageSource(page: Page, src: string): Promise<GeneratedImage> {
+  if (src.startsWith("data:image/")) {
+    const match = src.match(/^data:image\/[^;,]+;base64,([\s\S]+)$/);
+    if (!match) throw new Error("The generated image data URL is invalid.");
+    return validateImage(Buffer.from(match[1], "base64"));
+  }
+
+  if (src.startsWith("blob:")) {
+    const base64 = await page.evaluate(async (imageUrl) => {
+      const response = await fetch(imageUrl);
+      if (!response.ok) {
+        throw new Error("Could not read the generated image blob.");
+      }
+      const blob = await response.blob();
+      return await new Promise<string>((resolvePromise, rejectPromise) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result);
+          const comma = result.indexOf(",");
+          if (comma < 0) {
+            rejectPromise(new Error("The generated image blob is invalid."));
+            return;
+          }
+          resolvePromise(result.slice(comma + 1));
+        };
+        reader.onerror = () =>
+          rejectPromise(new Error("Could not read the generated image blob."));
+        reader.readAsDataURL(blob);
+      });
+    }, src);
+    return validateImage(Buffer.from(base64, "base64"));
+  }
+
+  let imageUrl: URL;
+  try {
+    imageUrl = new URL(src, page.url());
+  } catch {
+    throw new Error("The generated image URL is invalid.");
+  }
+  if (imageUrl.protocol !== "https:" && imageUrl.protocol !== "http:") {
+    throw new Error("The generated image URL uses an unsupported protocol.");
+  }
+  const response = await page.request.get(imageUrl.href, { timeout: 30_000 });
+  if (!response.ok()) {
+    throw new Error(
+      `Could not download generated image (HTTP ${response.status()}).`,
+    );
+  }
+  return validateImage(Buffer.from(await response.body()));
+}
+
+async function downloadGeneratedImage(
+  page: Page,
+  image: Locator,
+): Promise<GeneratedImage> {
+  await image.scrollIntoViewIfNeeded().catch(() => undefined);
+  await image.hover().catch(() => undefined);
+
+  const buttonResult = await tryDownloadButton(page, image).catch(() => null);
+  if (buttonResult) return buttonResult;
+
+  const src = await image
+    .evaluate((element) => {
+      const imageElement = element as HTMLImageElement;
+      return imageElement.currentSrc || imageElement.src;
+    })
+    .catch(() => "");
+  if (!src) throw new Error("Could not identify the generated image URL.");
+  return readImageSource(page, src);
 }
 
 export class BrowserManager {
@@ -373,51 +630,34 @@ export class BrowserManager {
         );
       }
 
-      const images =
-        profile === "chatgpt"
-          ? page.locator('[data-message-author-role="assistant"] img')
-          : page.locator("model-response img, .response-container img");
-      const imageCount = await images.count();
+      const previousSources = new Set(
+        await page.locator("img").evaluateAll((elements) =>
+          elements
+            .filter((element): element is HTMLImageElement =>
+              element instanceof HTMLImageElement,
+            )
+            .map((image) => image.currentSrc || image.src)
+            .filter(Boolean),
+        ),
+      );
       const composer = page.getByRole("textbox").last();
       await composer.waitFor({ state: "visible", timeout: 30_000 });
       await composer.fill(prompt);
       await composer.press("Enter");
-      const generatedImage = images.last();
-      await page.waitForFunction(
-        ({ selector, previousCount }) =>
-          document.querySelectorAll(selector).length > previousCount,
-        {
-          selector:
-            profile === "chatgpt"
-              ? '[data-message-author-role="assistant"] img'
-              : "model-response img, .response-container img",
-          previousCount: imageCount,
-        },
-        { timeout: 180_000 },
+      const generatedImage = await waitForGeneratedImage(
+        page,
+        profile,
+        previousSources,
       );
-      await generatedImage.waitFor({ state: "visible", timeout: 20_000 });
-      await generatedImage.click();
 
-      const downloadButton = page
-        .getByRole("button", { name: /download/i })
-        .last();
-      await downloadButton.waitFor({ state: "visible", timeout: 20_000 });
-      await mkdir(downloadDirectory, { recursive: true });
-      const downloadPromise = page.waitForEvent("download", {
-        timeout: 45_000,
-      });
       await onProgress?.("downloading");
-      await downloadButton.click();
-      const download = await downloadPromise;
-      const extension = extname(download.suggestedFilename()) || ".png";
-      const safeExtension = /^\.[a-z0-9]{2,5}$/i.test(extension)
-        ? extension
-        : ".png";
+      const imageResult = await downloadGeneratedImage(page, generatedImage);
+      await mkdir(downloadDirectory, { recursive: true });
       const filePath = join(
         downloadDirectory,
-        `${basename(profile)}-${crypto.randomUUID()}${safeExtension}`,
+        `${basename(profile)}-${crypto.randomUUID()}.${imageResult.extension}`,
       );
-      await download.saveAs(filePath);
+      await writeFile(filePath, imageResult.bytes, { flag: "wx" });
       return { filePath };
     } catch (error) {
       if (error instanceof BrowserManagerError) throw error;
@@ -450,9 +690,14 @@ export class BrowserManager {
     try {
       context = await this.launchContext(profilePath, {
         headless: false,
-        ...(profileName
-          ? { args: [`--profile-directory=${profileName}`] }
-          : {}),
+        args: [
+          "--start-maximized",
+          ...(profileName ? [`--profile-directory=${profileName}`] : []),
+        ],
+        viewport: null,
+        slowMo: 100,
+        acceptDownloads: true,
+        timeout: 30_000,
         ...(executablePath ? { executablePath } : {}),
       });
       if (this.closing) {

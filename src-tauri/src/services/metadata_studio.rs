@@ -7,6 +7,14 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(target_os = "windows")]
+const BRAVE_EXECUTABLE_PATH: &str =
+    r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe";
+#[cfg(target_os = "windows")]
+const BRAVE_USER_DATA_PATH: &str =
+    r"C:\Users\GIGABYTE\AppData\Local\BraveSoftware\Brave-Browser\User Data";
+const BRAVE_PROFILE_DIRECTORY: &str = "Default";
+
 use crate::errors::{AppError, AppResult};
 
 use crate::models::metadata_studio::{
@@ -652,12 +660,26 @@ pub async fn generate_selected_images(
         .ok_or_else(|| {
             AppError::InvalidInput("Configure the asset storage path in Settings.".into())
         })?;
-    let browser_id = preferences["selectedBrowserId"]
+    let configured_browser_id = preferences["selectedBrowserId"]
         .as_str()
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
             AppError::InvalidInput("Select a browser in Settings before generating images.".into())
         })?;
+    let browser_id = if configured_browser_id == "playwright-chromium"
+        && resolve_selected_browser("brave").is_ok()
+        && resolve_native_browser_profile("brave").is_ok()
+    {
+        sqlx::query(
+            "UPDATE app_settings SET value_json = json_set(value_json, \
+             '$.selectedBrowserId', 'brave') WHERE key = 'app.preferences'",
+        )
+        .execute(pool)
+        .await?;
+        "brave"
+    } else {
+        configured_browser_id
+    };
     let executable_path = resolve_selected_browser(browser_id)?;
     let native_profile = if browser_id == "playwright-chromium" {
         None
@@ -804,6 +826,17 @@ fn resolve_selected_browser(browser_id: &str) -> AppResult<Option<String>> {
     if browser_id == "playwright-chromium" {
         return Ok(None);
     }
+    #[cfg(target_os = "windows")]
+    if browser_id == "brave" {
+        return Path::new(BRAVE_EXECUTABLE_PATH)
+            .is_file()
+            .then(|| Some(BRAVE_EXECUTABLE_PATH.to_string()))
+            .ok_or_else(|| {
+                AppError::InvalidInput(
+                    "The configured Brave executable is unavailable.".into(),
+                )
+            });
+    }
     if !matches!(browser_id, "chrome" | "edge" | "brave") {
         return Err(AppError::InvalidInput(
             "The selected browser is not supported.".into(),
@@ -835,10 +868,7 @@ fn resolve_native_browser_profile(browser_id: &str) -> AppResult<(PathBuf, Strin
         match browser_id {
             "chrome" => base.join("Google").join("Chrome").join("User Data"),
             "edge" => base.join("Microsoft").join("Edge").join("User Data"),
-            "brave" => base
-                .join("BraveSoftware")
-                .join("Brave-Browser")
-                .join("User Data"),
+            "brave" => PathBuf::from(BRAVE_USER_DATA_PATH),
             _ => {
                 return Err(AppError::InvalidInput(
                     "The selected browser profile is unsupported.".into(),
@@ -895,7 +925,7 @@ fn resolve_native_browser_profile(browser_id: &str) -> AppResult<(PathBuf, Strin
             "The selected browser's user profile was not found.".into(),
         ));
     }
-    let profile_name = "Default".to_string();
+    let profile_name = BRAVE_PROFILE_DIRECTORY.to_string();
     if !browser_root.join(&profile_name).is_dir() {
         return Err(AppError::InvalidInput(
             "The selected browser's active profile was not found.".into(),
