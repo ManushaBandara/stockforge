@@ -832,9 +832,7 @@ fn resolve_selected_browser(browser_id: &str) -> AppResult<Option<String>> {
             .is_file()
             .then(|| Some(BRAVE_EXECUTABLE_PATH.to_string()))
             .ok_or_else(|| {
-                AppError::InvalidInput(
-                    "The configured Brave executable is unavailable.".into(),
-                )
+                AppError::InvalidInput("The configured Brave executable is unavailable.".into())
             });
     }
     if !matches!(browser_id, "chrome" | "edge" | "brave") {

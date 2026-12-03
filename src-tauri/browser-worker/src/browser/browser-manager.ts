@@ -51,9 +51,7 @@ interface GeneratedImage {
 export function detectImageFormat(bytes: Buffer): ImageExtension | null {
   if (
     bytes.length >= 8 &&
-    bytes
-      .subarray(0, 8)
-      .equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
   ) {
     return "png";
   }
@@ -176,7 +174,10 @@ async function detectHumanVerification(page: Page): Promise<boolean> {
   if (/(?:challenge|captcha|verify)/.test(url)) {
     return true;
   }
-  const body = await page.locator("body").innerText().catch(() => "");
+  const body = await page
+    .locator("body")
+    .innerText()
+    .catch(() => "");
   return /verify you are human|confirm you.re not a robot|complete the captcha|unusual activity|security verification/i.test(
     body,
   );
@@ -239,8 +240,7 @@ async function waitForGeneratedImage(
       const generatedAlt =
         isNewImage && /^generated image\b/i.test(details.alt.trim());
       const newAssistantImage =
-        isNewImage &&
-        (details.inAssistantContent || profile === "gemini");
+        isNewImage && (details.inAssistantContent || profile === "gemini");
       if (generatedAlt || newAssistantImage) {
         return image;
       }
@@ -294,7 +294,10 @@ async function tryDownloadButton(
   return null;
 }
 
-async function readImageSource(page: Page, src: string): Promise<GeneratedImage> {
+async function readImageSource(
+  page: Page,
+  src: string,
+): Promise<GeneratedImage> {
   if (src.startsWith("data:image/")) {
     const match = src.match(/^data:image\/[^;,]+;base64,([\s\S]+)$/);
     if (!match) throw new Error("The generated image data URL is invalid.");
@@ -633,8 +636,9 @@ export class BrowserManager {
       const previousSources = new Set(
         await page.locator("img").evaluateAll((elements) =>
           elements
-            .filter((element): element is HTMLImageElement =>
-              element instanceof HTMLImageElement,
+            .filter(
+              (element): element is HTMLImageElement =>
+                element instanceof HTMLImageElement,
             )
             .map((image) => image.currentSrc || image.src)
             .filter(Boolean),
