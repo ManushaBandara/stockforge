@@ -266,6 +266,8 @@ CREATE TABLE IF NOT EXISTS job_attempts (
     UNIQUE (job_id, attempt_number)
 );
 ;
+CREATE UNIQUE INDEX idx_job_attempts_id_unique
+ON job_attempts(id);
 
 -- Data exporting was unselected.
 

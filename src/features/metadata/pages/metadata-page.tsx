@@ -401,6 +401,40 @@ export default function MetadataPage() {
     setSelectedIds(new Set());
   }
   console.log("Selected image path:", selectedImage?.imagePath);
+
+  async function handleGenerateSelectedImages() {
+    if (selectedIds.size === 0 || isGenerating) return;
+
+    setIsGenerating(true);
+
+    const toastId = toast.loading("Adding image generation jobs...");
+
+    try {
+      const jobIds = await invoke<string[]>("create_image_generation_jobs", {
+        stockIdeaIds: Array.from(selectedIds),
+      });
+
+      await loadMetadataStudio();
+      setSelectedIds(new Set());
+
+      if (jobIds.length === 0) {
+        toast.info("Selected ideas already have active jobs.", {
+          id: toastId,
+        });
+      } else {
+        toast.success(`${jobIds.length} image generation job(s) added.`, {
+          id: toastId,
+        });
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error), {
+        id: toastId,
+      });
+    } finally {
+      setIsGenerating(false);
+    }
+  }
+
   return (
     <div>
       <PageHeader
@@ -956,7 +990,7 @@ export default function MetadataPage() {
 
             <button
               type="button"
-              //onClick={handleGenerateSelectedImages}
+              onClick={handleGenerateSelectedImages}
               disabled={selectedMissingCount === 0 || isGenerating}
               className={`${buttonClass} w-full flex items-center justify-center gap-2 text-center disabled:cursor-not-allowed disabled:opacity-40`}
             >
