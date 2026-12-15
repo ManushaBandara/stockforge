@@ -1,7 +1,18 @@
-use sqlx::SqlitePool;
+use serde::Serialize;
+use sqlx::{FromRow, SqlitePool};
 use uuid::Uuid;
 
 use crate::errors::{AppError, AppResult};
+
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageGenerationJob {
+    pub job_id: String,
+    pub stock_idea_id: String,
+    pub name: String,
+    pub image_prompt: String,
+    pub attempt_count: i64,
+}
 
 pub async fn create_image_generation_jobs(
     pool: &SqlitePool,
@@ -108,4 +119,78 @@ pub async fn create_image_generation_jobs(
     transaction.commit().await?;
 
     Ok(job_ids)
+}
+
+pub async fn get_next_image_generation_job(
+    pool: &SqlitePool,
+) -> AppResult<Option<ImageGenerationJob>> {
+    let mut transaction = pool.begin().await?;
+
+    // Find the next pending image-generation job.
+    let job_id: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM jobs
+        WHERE job_type = 'other'
+          AND json_extract(payload_json, '$.task') = 'generate_image'
+          AND status = 'pending'
+          AND attempt_count < max_attempts
+        ORDER BY priority DESC, created_at ASC
+        LIMIT 1
+        "#,
+    )
+    .fetch_optional(&mut *transaction)
+    .await?;
+
+    let Some(job_id) = job_id else {
+        transaction.commit().await?;
+        return Ok(None);
+    };
+
+    // Claim the job so another worker cannot claim it.
+    let result = sqlx::query(
+        r#"
+        UPDATE jobs
+        SET status = 'running',
+            attempt_count = attempt_count + 1,
+            started_at = datetime('now'),
+            updated_at = datetime('now')
+        WHERE id = ?
+          AND status = 'pending'
+        "#,
+    )
+    .bind(&job_id)
+    .execute(&mut *transaction)
+    .await?;
+
+    if result.rows_affected() == 0 {
+        transaction.commit().await?;
+        return Ok(None);
+    }
+
+    // Retrieve the stock idea data required by Playwright.
+    let job = sqlx::query_as::<_, ImageGenerationJob>(
+        r#"
+    SELECT
+        jobs.id AS job_id,
+        stock_ideas.id AS stock_idea_id,
+        stock_ideas.name AS name,
+        stock_ideas.image_prompt AS image_prompt,
+        jobs.attempt_count AS attempt_count
+    FROM jobs
+    INNER JOIN stock_ideas
+        ON stock_ideas.id = json_extract(
+            jobs.payload_json,
+            '$.stockIdeaId'
+        )
+    WHERE jobs.id = ?
+    "#,
+    )
+    .bind(&job_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+
+    transaction.commit().await?;
+
+    Ok(Some(job))
 }

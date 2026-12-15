@@ -435,6 +435,32 @@ export default function MetadataPage() {
     }
   }
 
+  // test shit
+
+  async function handleTestNextJob() {
+    try {
+      const job = await invoke<{
+        jobId: string;
+        stockIdeaId: string;
+        name: string;
+        imagePrompt: string;
+        attemptCount: number;
+      } | null>("get_next_image_generation_job");
+
+      console.log("Next image generation job:", job);
+
+      if (!job) {
+        toast.info("No pending image generation jobs.");
+        return;
+      }
+
+      toast.success(`Retrieved job for: ${job.name}`);
+    } catch (error) {
+      console.error("Failed to retrieve next job:", error);
+      toast.error(String(error));
+    }
+  }
+
   return (
     <div>
       <PageHeader
@@ -633,6 +659,7 @@ export default function MetadataPage() {
                       />
                     )}
 
+                    {/* <button onClick={handleTestNextJob}>Test Next Job</button>*/}
                     <button
                       type="button"
                       onClick={() => setSelectedId(item.id)}

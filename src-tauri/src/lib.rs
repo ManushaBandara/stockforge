@@ -125,6 +125,7 @@ pub fn run() {
             commands::manual_assets::import_manual_batch_assets,
             commands::jobs::create_image_generation_jobs,
             commands::metadata_studio::save_metadata_studio_item,
+            commands::jobs::get_next_image_generation_job,
         ])
         .run(tauri::generate_context!())
         .expect("Failed to run StockForge");
