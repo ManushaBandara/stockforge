@@ -410,7 +410,7 @@ export default function MetadataPage() {
     const toastId = toast.loading("Adding image generation jobs...");
 
     try {
-      const jobIds = await invoke<string[]>("create_image_generation_jobs", {
+      const jobIds = await invoke<string[]>("start_image_generation", {
         stockIdeaIds: Array.from(selectedIds),
       });
 
@@ -437,29 +437,29 @@ export default function MetadataPage() {
 
   // test shit
 
-  async function handleTestNextJob() {
-    try {
-      const job = await invoke<{
-        jobId: string;
-        stockIdeaId: string;
-        name: string;
-        imagePrompt: string;
-        attemptCount: number;
-      } | null>("get_next_image_generation_job");
+  // async function handleTestNextJob() {
+  //   try {
+  //     const job = await invoke<{
+  //       jobId: string;
+  //       stockIdeaId: string;
+  //       name: string;
+  //       imagePrompt: string;
+  //       attemptCount: number;
+  //     } | null>("get_next_image_generation_job");
 
-      console.log("Next image generation job:", job);
+  //     console.log("Next image generation job:", job);
 
-      if (!job) {
-        toast.info("No pending image generation jobs.");
-        return;
-      }
+  //     if (!job) {
+  //       toast.info("No pending image generation jobs.");
+  //       return;
+  //     }
 
-      toast.success(`Retrieved job for: ${job.name}`);
-    } catch (error) {
-      console.error("Failed to retrieve next job:", error);
-      toast.error(String(error));
-    }
-  }
+  //     toast.success(`Retrieved job for: ${job.name}`);
+  //   } catch (error) {
+  //     console.error("Failed to retrieve next job:", error);
+  //     toast.error(String(error));
+  //   }
+  // }
 
   return (
     <div>

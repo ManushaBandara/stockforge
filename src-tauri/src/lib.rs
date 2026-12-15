@@ -7,6 +7,9 @@ mod worker;
 use db::DbState;
 use tauri::Manager;
 
+use std::process::Child;
+use std::sync::Mutex;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -103,7 +106,7 @@ pub fn run() {
             })?;
 
             app.manage(DbState { pool: pool.clone() });
-
+            app.manage(WorkerProcess(Mutex::new(None)));
             let worker_token = uuid::Uuid::new_v4().to_string();
 
             app.manage(WorkerToken(worker_token.clone()));
@@ -136,9 +139,11 @@ pub fn run() {
             commands::jobs::create_image_generation_jobs,
             commands::metadata_studio::save_metadata_studio_item,
             commands::jobs::get_next_image_generation_job,
+            commands::jobs::start_image_generation,
         ])
         .run(tauri::generate_context!())
         .expect("Failed to run StockForge");
 }
 
 pub(crate) struct WorkerToken(pub(crate) String);
+pub(crate) struct WorkerProcess(pub(crate) Mutex<Option<Child>>);
