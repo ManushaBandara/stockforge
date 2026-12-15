@@ -82,9 +82,11 @@ export async function detectHumanVerification(page: Page): Promise<void> {
   }
 }
 
-export async function waitForGeneratedImage(page: Page): Promise<Locator> {
+export async function waitForGeneratedImage(
+  page: Page,
+  previousImageSources: Set<string>,
+): Promise<Locator> {
   const deadline = Date.now() + IMAGE_TIMEOUT;
-
   const images = page.locator('img[alt^="Generated image" i]');
 
   while (Date.now() < deadline) {
@@ -96,6 +98,14 @@ export async function waitForGeneratedImage(page: Page): Promise<Locator> {
       const image = images.nth(index);
 
       if (!(await image.isVisible())) {
+        continue;
+      }
+
+      const source = await image.evaluate(
+        (element: HTMLImageElement) => element.currentSrc || element.src,
+      );
+
+      if (!source || previousImageSources.has(source)) {
         continue;
       }
 
