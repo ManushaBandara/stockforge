@@ -194,3 +194,64 @@ pub async fn get_next_image_generation_job(
 
     Ok(Some(job))
 }
+
+pub async fn complete_image_generation_job(pool: &SqlitePool, job_id: &str) -> AppResult<()> {
+    let result = sqlx::query(
+        r#"
+        UPDATE jobs
+        SET status = 'completed',
+            finished_at = datetime('now'),
+            updated_at = datetime('now'),
+            error_code = NULL,
+            error_message = NULL
+        WHERE id = ?
+          AND job_type = 'other'
+          AND json_extract(payload_json, '$.task') = 'generate_image'
+          AND status = 'running'
+        "#,
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(AppError::InvalidInput(format!(
+            "Cannot complete job: {job_id} is not running or does not exist."
+        )));
+    }
+
+    Ok(())
+}
+
+pub async fn fail_image_generation_job(
+    pool: &SqlitePool,
+    job_id: &str,
+    error_message: &str,
+) -> AppResult<()> {
+    let result = sqlx::query(
+        r#"
+        UPDATE jobs
+        SET status = 'failed',
+            finished_at = datetime('now'),
+            updated_at = datetime('now'),
+            error_code = 'IMAGE_GENERATION_FAILED',
+            error_message = ?
+        WHERE id = ?
+          AND job_type = 'other'
+          AND json_extract(payload_json, '$.task') = 'generate_image'
+          AND status = 'running'
+        "#,
+    )
+    .bind(error_message)
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(AppError::InvalidInput(format!(
+            "Cannot fail job: {job_id} is not running or does not exist."
+        )));
+    }
+
+    Ok(())
+}

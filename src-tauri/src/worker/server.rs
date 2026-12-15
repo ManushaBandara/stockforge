@@ -3,7 +3,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
 };
 use sqlx::SqlitePool;
 
@@ -20,9 +20,10 @@ pub async fn start_worker_server(
     token: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let state = WorkerState { pool, token };
-
     let app = Router::new()
         .route("/api/worker/next-job", get(get_next_job))
+        .route("/api/worker/jobs/{job_id}/complete", post(complete_job))
+        .route("/api/worker/jobs/{job_id}/fail", post(fail_job))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:43127").await?;
@@ -35,11 +36,7 @@ pub async fn start_worker_server(
 }
 
 async fn get_next_job(State(state): State<WorkerState>, headers: HeaderMap) -> impl IntoResponse {
-    let provided_token = headers
-        .get("x-worker-token")
-        .and_then(|value| value.to_str().ok());
-
-    if provided_token != Some(state.token.as_str()) {
+    if !is_authorized(&headers, &state.token) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
@@ -63,4 +60,76 @@ async fn get_next_job(State(state): State<WorkerState>, headers: HeaderMap) -> i
                 .into_response()
         }
     }
+}
+
+use axum::extract::Path;
+
+async fn complete_job(
+    State(state): State<WorkerState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&headers, &state.token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "Unauthorized"})),
+        )
+            .into_response();
+    }
+
+    match jobs::complete_image_generation_job(&state.pool, &job_id).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"success": true}))).into_response(),
+
+        Err(error) => {
+            eprintln!("Worker job completion failed: {error}");
+
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FailJobRequest {
+    error_message: String,
+}
+
+async fn fail_job(
+    State(state): State<WorkerState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<FailJobRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&headers, &state.token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "Unauthorized"})),
+        )
+            .into_response();
+    }
+
+    match jobs::fail_image_generation_job(&state.pool, &job_id, &payload.error_message).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"success": true}))).into_response(),
+
+        Err(error) => {
+            eprintln!("Worker job failure update failed: {error}");
+
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn is_authorized(headers: &HeaderMap, expected_token: &str) -> bool {
+    headers
+        .get("x-worker-token")
+        .and_then(|value| value.to_str().ok())
+        == Some(expected_token)
 }
