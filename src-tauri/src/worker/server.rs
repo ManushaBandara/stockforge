@@ -1,13 +1,17 @@
 use axum::{
     Json, Router,
-    extract::State,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
 };
+
 use sqlx::SqlitePool;
 
 use crate::services::jobs;
+
+use crate::services::metadata_studio;
 
 #[derive(Clone)]
 struct WorkerState {
@@ -24,6 +28,11 @@ pub async fn start_worker_server(
         .route("/api/worker/next-job", get(get_next_job))
         .route("/api/worker/jobs/{job_id}/complete", post(complete_job))
         .route("/api/worker/jobs/{job_id}/fail", post(fail_job))
+        .route(
+            "/api/worker/jobs/{job_id}/image",
+            post(upload_generated_image),
+        )
+        .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:43127").await?;
@@ -61,8 +70,6 @@ async fn get_next_job(State(state): State<WorkerState>, headers: HeaderMap) -> i
         }
     }
 }
-
-use axum::extract::Path;
 
 async fn complete_job(
     State(state): State<WorkerState>,
@@ -132,4 +139,35 @@ fn is_authorized(headers: &HeaderMap, expected_token: &str) -> bool {
         .get("x-worker-token")
         .and_then(|value| value.to_str().ok())
         == Some(expected_token)
+}
+
+async fn upload_generated_image(
+    State(state): State<WorkerState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if !is_authorized(&headers, &state.token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "Unauthorized"})),
+        )
+            .into_response();
+    }
+
+    match metadata_studio::save_generated_image(&state.pool, &job_id, &body).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"success": true}))).into_response(),
+
+        Err(error) => {
+            eprintln!("Generated image persistence failed: {error}");
+
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": error.to_string()
+                })),
+            )
+                .into_response()
+        }
+    }
 }

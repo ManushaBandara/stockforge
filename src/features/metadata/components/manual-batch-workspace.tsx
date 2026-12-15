@@ -4,11 +4,9 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertCircle,
   Check,
-  Clock3,
   FileImage,
   ImagePlus,
   Loader2,
-  Plus,
   Save,
   Trash2,
   X,
@@ -17,7 +15,6 @@ import {
 import {
   Panel,
   PanelHeading,
-  StatusBadge,
   inputClass,
   buttonClass,
 } from "@/components/ui/page-ui";

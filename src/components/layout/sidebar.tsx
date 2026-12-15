@@ -3,12 +3,10 @@ import {
   MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
-  Code2,
 } from "lucide-react";
 import Navigation from "./navigation";
 
 import { useEffect, useState } from "react";
-import packageJson from "../../../package.json";
 
 interface SidebarProps {
   activePage: string;

@@ -601,3 +601,251 @@ pub async fn save_metadata_studio_item(
 
     Ok(())
 }
+
+pub async fn save_generated_image(
+    pool: &SqlitePool,
+    job_id: &str,
+    image_bytes: &[u8],
+) -> AppResult<()> {
+    if image_bytes.is_empty() || image_bytes.len() > 100 * 1024 * 1024 {
+        return Err(AppError::InvalidInput(
+            "Generated image must be larger than 0 bytes and no larger than 100 MB.".into(),
+        ));
+    }
+
+    // Validate the actual image signature, not just the filename.
+    let (extension, mime_type) = if image_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ("png", "image/png")
+    } else if image_bytes.starts_with(b"\xff\xd8\xff") {
+        ("jpg", "image/jpeg")
+    } else if image_bytes.len() >= 12
+        && &image_bytes[0..4] == b"RIFF"
+        && &image_bytes[8..12] == b"WEBP"
+    {
+        ("webp", "image/webp")
+    } else {
+        return Err(AppError::InvalidInput(
+            "Unsupported generated image format. Expected PNG, JPEG or WebP.".into(),
+        ));
+    };
+
+    let mut destination: Option<PathBuf> = None;
+
+    let result: AppResult<()> = async {
+        let mut transaction = pool.begin().await?;
+
+        // Only accept an active image-generation job.
+        let job = sqlx::query(
+            r#"
+            SELECT asset_id, payload_json
+            FROM jobs
+            WHERE id = ?
+              AND job_type = 'other'
+              AND status = 'running'
+              AND json_extract(payload_json, '$.task') = 'generate_image'
+            "#,
+        )
+        .bind(job_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or_else(|| {
+            AppError::InvalidInput("Image-generation job was not found or is not running.".into())
+        })?;
+
+        let existing_asset_id: Option<String> = job.try_get("asset_id")?;
+        let payload_json: String = job.try_get("payload_json")?;
+        let payload: serde_json::Value = serde_json::from_str(&payload_json)?;
+
+        let stock_idea_id = payload["stockIdeaId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                AppError::InvalidInput("Image-generation job has an invalid stock idea ID.".into())
+            })?;
+
+        // Read the configured storage directory.
+        let preferences: Option<String> =
+            sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key = 'app.preferences'")
+                .fetch_optional(&mut *transaction)
+                .await?;
+
+        let preferences = preferences.ok_or_else(|| {
+            AppError::InvalidInput("Storage preferences have not been configured.".into())
+        })?;
+
+        let preferences: serde_json::Value = serde_json::from_str(&preferences)?;
+
+        let storage_path = preferences["storagePath"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                AppError::InvalidInput(
+                    "Please configure the asset storage path in Settings.".into(),
+                )
+            })?;
+
+        let storage_root = PathBuf::from(storage_path);
+
+        let idea_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM stock_ideas WHERE id = ?)")
+                .bind(stock_idea_id)
+                .fetch_one(&mut *transaction)
+                .await?;
+
+        if !idea_exists {
+            return Err(AppError::InvalidInput(
+                "Stock idea associated with this job no longer exists.".into(),
+            ));
+        }
+
+        // Reuse the asset associated with the job, or create one.
+        let (asset_id, is_new_asset) = if let Some(asset_id) = existing_asset_id {
+            let asset_exists: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM assets
+                    WHERE id = ?
+                      AND stock_idea_id = ?
+                      AND source_type != 'manual'
+                      AND deleted_at IS NULL
+                      AND is_archived = 0
+                )
+                "#,
+            )
+            .bind(&asset_id)
+            .bind(stock_idea_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+
+            if !asset_exists {
+                return Err(AppError::InvalidInput(
+                    "The asset associated with this job is no longer available.".into(),
+                ));
+            }
+
+            (asset_id, false)
+        } else {
+            (Uuid::new_v4().to_string(), true)
+        };
+
+        let filename = format!("{asset_id}.{extension}");
+        let destination_dir = storage_root.join("originals").join(stock_idea_id);
+
+        std::fs::create_dir_all(&destination_dir)?;
+
+        let image_path = destination_dir.join(&filename);
+        destination = Some(image_path.clone());
+
+        std::fs::write(&image_path, image_bytes)?;
+
+        if is_new_asset {
+            let already_selected: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM assets
+                    WHERE stock_idea_id = ?
+                      AND is_selected = 1
+                      AND deleted_at IS NULL
+                      AND is_archived = 0
+                )
+                "#,
+            )
+            .bind(stock_idea_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO assets (
+                    id,
+                    original_filename,
+                    status,
+                    source_type,
+                    created_at,
+                    updated_at,
+                    stock_idea_id,
+                    is_selected
+                )
+                VALUES (?, ?, 'imported', 'generated',
+                        datetime('now'), datetime('now'), ?, ?)
+                "#,
+            )
+            .bind(&asset_id)
+            .bind(&filename)
+            .bind(stock_idea_id)
+            .bind(!already_selected)
+            .execute(&mut *transaction)
+            .await?;
+        } else {
+            sqlx::query("UPDATE assets SET updated_at = datetime('now') WHERE id = ?")
+                .bind(&asset_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+
+        let file_id = Uuid::new_v4().to_string();
+
+        sqlx::query(
+            r#"
+            INSERT INTO asset_files (
+                id,
+                asset_id,
+                file_type,
+                storage_path,
+                filename,
+                mime_type,
+                file_size,
+                created_at
+            )
+            VALUES (?, ?, 'original', ?, ?, ?, ?, datetime('now'))
+            "#,
+        )
+        .bind(&file_id)
+        .bind(&asset_id)
+        .bind(image_path.to_string_lossy().to_string())
+        .bind(&filename)
+        .bind(mime_type)
+        .bind(image_bytes.len() as i64)
+        .execute(&mut *transaction)
+        .await?;
+
+        // Complete the job only after the image and asset records are ready.
+        let update = sqlx::query(
+            r#"
+            UPDATE jobs
+            SET status = 'completed',
+                finished_at = datetime('now'),
+                updated_at = datetime('now'),
+                error_code = NULL,
+                error_message = NULL
+            WHERE id = ?
+              AND status = 'running'
+            "#,
+        )
+        .bind(job_id)
+        .execute(&mut *transaction)
+        .await?;
+
+        if update.rows_affected() == 0 {
+            return Err(AppError::InvalidInput(
+                "Could not complete the image-generation job.".into(),
+            ));
+        }
+
+        transaction.commit().await?;
+
+        Ok(())
+    }
+    .await;
+
+    // Avoid leaving an image file behind if persistence fails.
+    if result.is_err() {
+        if let Some(path) = destination {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    result
+}
