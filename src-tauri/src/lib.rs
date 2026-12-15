@@ -3,7 +3,7 @@ mod db;
 mod errors;
 mod models;
 mod services;
-
+mod worker;
 use db::DbState;
 use tauri::Manager;
 
@@ -102,7 +102,17 @@ pub fn run() {
                 Ok::<(), std::io::Error>(())
             })?;
 
-            app.manage(DbState { pool });
+            app.manage(DbState { pool: pool.clone() });
+
+            let worker_token = uuid::Uuid::new_v4().to_string();
+
+            app.manage(WorkerToken(worker_token.clone()));
+
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = worker::server::start_worker_server(pool, worker_token).await {
+                    eprintln!("Worker server failed: {error}");
+                }
+            });
 
             Ok(())
         })
@@ -130,3 +140,5 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("Failed to run StockForge");
 }
+
+pub(crate) struct WorkerToken(pub(crate) String);
