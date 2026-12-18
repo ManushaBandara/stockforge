@@ -98,6 +98,11 @@ async function startWorker(): Promise<void> {
       waitUntil: "domcontentloaded",
     });
 
+    // Wait at least 15 seconds for ChatGPT to finish loading.
+    console.log("[Worker] Waiting 15 seconds for ChatGPT to load...");
+    await page.waitForTimeout(15000);
+    console.log("[Worker] ChatGPT loading wait completed.");
+
     console.log("[Worker] ChatGPT opened successfully.");
     console.log("[Worker] Browser is ready.");
 
